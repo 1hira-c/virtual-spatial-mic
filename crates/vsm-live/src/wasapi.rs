@@ -20,11 +20,11 @@ use windows::{
     core::{GUID, HSTRING, Interface, PWSTR},
 };
 
-struct Com {
+pub(crate) struct Com {
     initialized: bool,
 }
 impl Com {
-    fn new() -> Result<Self> {
+    pub(crate) fn new() -> Result<Self> {
         let hr = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
         if hr != RPC_E_CHANGED_MODE {
             hr.ok()?;
@@ -74,7 +74,7 @@ fn allocated_string(p: PWSTR) -> Result<String> {
 fn id(device: &IMMDevice) -> Result<String> {
     allocated_string(unsafe { device.GetId()? })
 }
-fn enum_devices() -> Result<IMMDeviceEnumerator> {
+pub(crate) fn enum_devices() -> Result<IMMDeviceEnumerator> {
     Ok(unsafe { CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)? })
 }
 fn format(mix: &Mix) -> Result<Value> {
@@ -108,6 +108,11 @@ fn supported(fmt: &Value, output: bool) -> bool {
             fmt["channels"] == 1 || fmt["channels"] == 2
         }
 }
+/// Detect the microphone actually selected by the running VRChat. Does not record.
+pub fn vrchat_microphone() -> Result<Value> {
+    crate::vrchat_audio::microphone()
+}
+
 pub fn devices() -> Result<Value> {
     let _com = Com::new()?;
     let enumerator = enum_devices()?;

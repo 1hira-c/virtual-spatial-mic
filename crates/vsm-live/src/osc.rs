@@ -412,12 +412,26 @@ impl OscLive {
             let stop = stop.clone();
             let info = info.clone();
             threads.push(thread::spawn(move||{
-            let run=(||->Result<()>{let client=reqwest::blocking::Client::builder().no_proxy().redirect(reqwest::redirect::Policy::none()).timeout(Duration::from_millis(200)).build()?;let types=live_types();let mut last=Instant::now()-Duration::from_secs(3);
+            let run=(||->Result<()>{let client=reqwest::blocking::Client::builder().no_proxy().redirect(reqwest::redirect::Policy::none()).timeout(Duration::from_millis(200)).build()?;let types=live_types();let mut last=Instant::now()-Duration::from_secs(3);let mut last_verified=None;
                 while !stop.load(Ordering::Relaxed){if last.elapsed()<Duration::from_secs(2){thread::sleep(Duration::from_millis(25));continue;}last=Instant::now();
                     let ports:Vec<u16>=candidates.lock().unwrap().iter().filter_map(|(&p,at)|(*at>Instant::now()).then_some(p)).collect();let verified:Vec<u16>=ports.into_iter().filter(|&p|get(&client,p,"/?HOST_INFO").ok().and_then(|s|serde_json::from_str::<Value>(&s).ok()).is_some_and(|h|h["NAME"].as_str().is_some_and(|s|s.starts_with("VRChat-Client-")))).collect();
-                    if verified.len()!=1{continue;}info.lock().unwrap()["verified_query_port"]=json!(verified[0]);
-                    for(address,kind)in &types{if stop.load(Ordering::Relaxed){break;}if address=="/avatar/change"||kind.len()!=1{continue;}let start=clock::now_ns()-origin;
-                        let row=match get(&client,verified[0],address){Ok(body)=>json!({"kind":"snapshot","receive_time_ns":clock::now_ns()-origin,"request_start_ns":start,"http_port":verified[0],"address":address,"body":body}),Err(e)=>json!({"kind":"snapshot_error","receive_time_ns":clock::now_ns()-origin,"address":address,"error":e.to_string()})};receive(row)?;
+                    if verified.len()!=1 {
+                        if last_verified.take().is_some() {
+                            receive(json!({"kind":"mute_state_unknown","receive_time_ns":clock::now_ns()-origin,"reason":"query_peer_unavailable"}))?;
+                        }
+                        info.lock().unwrap()["verified_query_port"]=Value::Null;
+                        continue;
+                    }
+                    if last_verified!=Some(verified[0]) {
+                        receive(json!({"kind":"mute_state_unknown","receive_time_ns":clock::now_ns()-origin,"reason":"query_peer_changed"}))?;
+                        last_verified=Some(verified[0]);
+                    }
+                    info.lock().unwrap()["verified_query_port"]=json!(verified[0]);
+                    // Read MuteSelf first: initial muted input must never leak while
+                    // slower/missing position parameters are being queried.
+                    for(address,kind)in types.iter().filter(|(a,_)|a.as_str()=="/avatar/parameters/MuteSelf")
+                        .chain(types.iter().filter(|(a,_)|a.as_str()!="/avatar/parameters/MuteSelf")){if stop.load(Ordering::Relaxed){break;}if address=="/avatar/change"||kind.len()!=1{continue;}let start=clock::now_ns()-origin;
+                        let row=match get(&client,verified[0],address){Ok(body)=>json!({"kind":"snapshot","receive_time_ns":clock::now_ns()-origin,"request_start_ns":start,"http_port":verified[0],"address":address,"body":body}),Err(e)=>json!({"kind":"snapshot_error","receive_time_ns":clock::now_ns()-origin,"request_start_ns":start,"address":address,"error":e.to_string()})};receive(row)?;
                     }
                 }Ok(())})();if let Err(e)=run{info.lock().unwrap()["error"]=json!(e.to_string());stop.store(true,Ordering::Relaxed);}
         }));

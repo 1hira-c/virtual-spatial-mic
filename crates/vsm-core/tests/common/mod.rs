@@ -51,6 +51,11 @@ pub fn events(path: &Path, seconds: usize) -> Result<()> {
     writeln!(
         f,
         "{}",
+        snapshot("/avatar/parameters/MuteSelf", json!(false), 0, "F")
+    )?;
+    writeln!(
+        f,
+        "{}",
         json!({"kind":"udp","receive_time_ns":0,"datagram_base64":"AAAA"})
     )?;
     writeln!(

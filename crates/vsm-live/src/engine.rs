@@ -20,6 +20,7 @@ use std::{
     time::Duration,
 };
 use vsm_core::{
+    mute::VoiceMute,
     processor::{ProcessedBlock, Processor},
     session::Lines,
 };
@@ -68,6 +69,7 @@ pub struct Engine {
     commands: Arc<Queue<Control>>,
     state: Arc<Mutex<Value>>,
     levels: Arc<Levels>,
+    mute_signal: Arc<AtomicBool>,
     worker: Option<JoinHandle<()>>,
 }
 fn update(state: &Mutex<Value>, value: Value) {
@@ -79,6 +81,10 @@ impl Engine {
     pub fn start(config: Value, output: AudioOutput) -> Result<Self> {
         vsm_core::session::settings(&config)?;
         let cancel = Arc::new(AtomicBool::new(false));
+        let mute_signal = Arc::new(AtomicBool::new(
+            config["follow_vrchat_mute"].as_bool().unwrap_or(false),
+        ));
+        let worker_mute_signal = mute_signal.clone();
         let commands = Arc::new(Queue::new(1024 * 1024));
         let state = Arc::new(Mutex::new(
             json!({"state":"initializing","message":"入力を準備しています","recording":false,"active":true}),
@@ -96,7 +102,7 @@ impl Engine {
         });
         let worker=thread::Builder::new().name("vsm-engine".into()).spawn(move||{
             let status:Status={let info=info.clone();Arc::new(move|value|update(&info,value))};
-            let result=std::panic::catch_unwind(std::panic::AssertUnwindSafe(||run(&config,stop,controls,output,status,input_levels)));
+            let result=std::panic::catch_unwind(std::panic::AssertUnwindSafe(||run(&config,stop,controls,output,status,input_levels,worker_mute_signal)));
             match result{Ok(Ok(report))=>update(&info,json!({"active":false,"recording":false,"state":report["status"],"message":if report["status"]=="failed"{format!("入力停止：{}",report["error"].as_str().unwrap_or("unknown"))}else{"入力は無効です".into()},"engine_report":report})),Ok(Err(e))=>update(&info,json!({"active":false,"recording":false,"state":"failed","message":e.to_string()})),Err(_)=>update(&info,json!({"active":false,"recording":false,"state":"failed","message":"音声処理スレッドが異常終了しました"}))}
         })?;
         Ok(Self {
@@ -104,6 +110,7 @@ impl Engine {
             commands,
             state,
             levels,
+            mute_signal,
             worker: Some(worker),
         })
     }
@@ -156,6 +163,10 @@ impl Engine {
     }
     pub fn status(&self) -> Value {
         self.state.lock().unwrap().clone()
+    }
+    /// Gate the live monitor immediately, independently of its 300 ms scheduling.
+    pub fn mute_signal(&self) -> Arc<AtomicBool> {
+        self.mute_signal.clone()
     }
     pub fn audio_levels(&self) -> [f32; 3] {
         let peaks = self.levels.take(clock::now_ns());
@@ -234,6 +245,67 @@ fn control(
     status(ring.stats());
     Ok(())
 }
+fn ingest_event(
+    event: Value,
+    origin: i64,
+    mute: &mut VoiceMute,
+    monitor_mute: &mut VoiceMute,
+    signal: &AtomicBool,
+    ring: &mut Ring,
+    processor: &mut Processor,
+) -> Result<()> {
+    mute.event(&event)?;
+    monitor_mute.event(&event)?;
+    let now = clock::now_ns() - origin;
+    // The capture gate follows source time, while the monitor follows the mute
+    // received now and clears already scheduled voice without waiting 100 ms.
+    monitor_mute.frame_mask(now, 1);
+    signal.store(
+        monitor_mute.status()["muted"].as_bool().unwrap_or(false),
+        Ordering::Release,
+    );
+    ring.event(&event, now)?;
+    processor.event(event)
+}
+
+fn process_packet(
+    mut packet: CapturedPacket,
+    mute: &mut VoiceMute,
+    ring: &mut Ring,
+    processor: &mut Processor,
+    output: &AudioOutput,
+    origin: i64,
+    channel: usize,
+    last_pose: &mut Value,
+) -> Result<()> {
+    // Mask every captured channel before the ring/preroll or raw file receives it.
+    // Keep all frames and hardware timestamps; toggles inside a packet are exact.
+    let mask = if packet.audio.flags & 4 != 0 && mute.status()["enabled"] == true {
+        // An invalid hardware timestamp cannot establish an unmuted interval.
+        vec![true; packet.audio.frames as usize]
+    } else {
+        mute.frame_mask(packet.audio.time, packet.audio.frames as usize)
+    };
+    for (samples, muted) in packet
+        .audio
+        .samples
+        .chunks_exact_mut(packet.audio.channels as usize)
+        .zip(mask)
+    {
+        if muted {
+            samples.fill(0.);
+        }
+    }
+    ring.audio(&packet, clock::now_ns() - origin)?;
+    deliver(
+        processor.push(&packet.audio, channel)?,
+        ring,
+        output,
+        origin,
+        last_pose,
+    )
+}
+
 fn run(
     config: &Value,
     cancel: Arc<AtomicBool>,
@@ -241,10 +313,13 @@ fn run(
     output: AudioOutput,
     status: Status,
     levels: Arc<Levels>,
+    mute_signal: Arc<AtomicBool>,
 ) -> Result<Value> {
     let origin = clock::now_ns();
     let mut ring = Ring::new(config.clone(), origin, status.clone())?;
     let mut processor = Processor::new(config, origin, Some(clock::now_ns))?;
+    let mut mute = VoiceMute::new(config["follow_vrchat_mute"].as_bool().unwrap_or(false));
+    let mut monitor_mute = VoiceMute::new(config["follow_vrchat_mute"].as_bool().unwrap_or(false));
     let audio = Arc::new(Queue::<CaptureEvent>::new(32 * 1024 * 1024));
     let events = Arc::new(Queue::<Value>::new(16 * 1024 * 1024));
     let mut fixtures = VecDeque::new();
@@ -342,16 +417,30 @@ fn run(
                 )?;
             }
             while let Some(event) = events.pop(Duration::ZERO) {
-                ring.event(&event, now)?;
-                processor.event(event)?;
+                ingest_event(
+                    event,
+                    origin,
+                    &mut mute,
+                    &mut monitor_mute,
+                    &mute_signal,
+                    &mut ring,
+                    &mut processor,
+                )?;
             }
             while fixtures
                 .front()
                 .is_some_and(|e| e["receive_time_ns"].as_i64().is_some_and(|t| t <= now))
             {
                 let event = fixtures.pop_front().unwrap();
-                ring.event(&event, now)?;
-                processor.event(event)?;
+                ingest_event(
+                    event,
+                    origin,
+                    &mut mute,
+                    &mut monitor_mute,
+                    &mute_signal,
+                    &mut ring,
+                    &mut processor,
+                )?;
             }
             if let Some(network) = &osc {
                 let info = network.status();
@@ -376,16 +465,14 @@ fn run(
             if pending.as_ref().is_some_and(|p: &CapturedPacket| {
                 cancel.load(Ordering::Relaxed) || p.audio.time + 100_000_000 <= now
             }) {
-                let packet = pending.take().unwrap();
-                ring.audio(&packet, now)?;
-                deliver(
-                    processor.push(
-                        &packet.audio,
-                        config["channel"].as_u64().unwrap_or(0) as usize,
-                    )?,
+                process_packet(
+                    pending.take().unwrap(),
+                    &mut mute,
                     &mut ring,
+                    &mut processor,
                     &output,
                     origin,
+                    config["channel"].as_u64().unwrap_or(0) as usize,
                     &mut last_pose,
                 )?;
             }
@@ -400,6 +487,7 @@ fn run(
                 info["message"] = last_pose["reason"].clone();
                 info["pose_ready"] = last_pose["valid"].clone();
                 info["statistics"] = processor.statistics();
+                info["vrchat_mute"] = monitor_mute.status();
                 info["active"] = json!(true);
                 info["network"] = osc
                     .as_ref()
@@ -423,17 +511,29 @@ fn run(
     // Retain already acquired packets even if a network/control error stops the
     // engine. Every accepted packet keeps its original device/QPC clock.
     let mut final_error = result.err();
+    while let Some(event) = events.pop(Duration::ZERO) {
+        if let Err(e) = ingest_event(
+            event,
+            origin,
+            &mut mute,
+            &mut monitor_mute,
+            &mute_signal,
+            &mut ring,
+            &mut processor,
+        ) {
+            final_error.get_or_insert(e);
+        }
+    }
     if let Some(packet) = pending.take() {
         let result = (|| {
-            ring.audio(&packet, clock::now_ns() - origin)?;
-            deliver(
-                processor.push(
-                    &packet.audio,
-                    config["channel"].as_u64().unwrap_or(0) as usize,
-                )?,
+            process_packet(
+                packet,
+                &mut mute,
                 &mut ring,
+                &mut processor,
                 &output,
                 origin,
+                config["channel"].as_u64().unwrap_or(0) as usize,
                 &mut last_pose,
             )
         })();
@@ -441,27 +541,18 @@ fn run(
             final_error.get_or_insert(e);
         }
     }
-    while let Some(event) = events.pop(Duration::ZERO) {
-        if let Err(e) = ring
-            .event(&event, clock::now_ns() - origin)
-            .and_then(|_| processor.event(event))
-        {
-            final_error.get_or_insert(e);
-        }
-    }
     while let Some(event) = audio.pop(Duration::ZERO) {
         match event {
             CaptureEvent::Packet(packet) => {
                 let result = (|| {
-                    ring.audio(&packet, clock::now_ns() - origin)?;
-                    deliver(
-                        processor.push(
-                            &packet.audio,
-                            config["channel"].as_u64().unwrap_or(0) as usize,
-                        )?,
+                    process_packet(
+                        packet,
+                        &mut mute,
                         &mut ring,
+                        &mut processor,
                         &output,
                         origin,
+                        config["channel"].as_u64().unwrap_or(0) as usize,
                         &mut last_pose,
                     )
                 })();
@@ -503,6 +594,7 @@ fn run(
         "input_disabled"
     });
     report["statistics"] = processor.statistics();
+    report["vrchat_mute"] = monitor_mute.status();
     report["ring"] = ring.stats();
     report["end_qpc_ns"] = json!(clock::now_ns());
     Ok(report)

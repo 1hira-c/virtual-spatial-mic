@@ -27,10 +27,14 @@ struct State {
 pub struct Monitor {
     state: Arc<Mutex<State>>,
     stop: Arc<AtomicBool>,
+    mute_signal: Arc<AtomicBool>,
     worker: Option<JoinHandle<()>>,
 }
 impl Monitor {
     pub fn new(endpoint: String) -> Result<Self> {
+        Self::new_with_mute(endpoint, Arc::new(AtomicBool::new(false)))
+    }
+    pub fn new_with_mute(endpoint: String, mute_signal: Arc<AtomicBool>) -> Result<Self> {
         let state = Arc::new(Mutex::new(State {
             blocks: VecDeque::new(),
             queued: 0,
@@ -42,6 +46,7 @@ impl Monitor {
         let stop = Arc::new(AtomicBool::new(false));
         let data = state.clone();
         let cancel = stop.clone();
+        let gate = mute_signal.clone();
         let worker = thread::Builder::new()
             .name("vsm-monitor".into())
             .spawn(move || {
@@ -63,6 +68,9 @@ impl Monitor {
                             {
                                 let mut state = data.lock().unwrap();
                                 state.ready = true;
+                                if gate.load(Ordering::Acquire) {
+                                    clear_pending(&mut state);
+                                }
                                 for i in 0..count as usize {
                                     let at = now + i as i64 * 1_000_000_000 / 48000;
                                     while state.blocks.front().is_some_and(|b| {
@@ -90,6 +98,10 @@ impl Monitor {
                                     }
                                 }
                             }
+                            // A mute may arrive while this render buffer is assembled.
+                            if gate.load(Ordering::Acquire) {
+                                samples.fill(0.);
+                            }
                             output.write(&samples)?;
                         }
                         Ok(())
@@ -109,6 +121,7 @@ impl Monitor {
         Ok(Self {
             state,
             stop,
+            mute_signal,
             worker: Some(worker),
         })
     }
@@ -118,6 +131,10 @@ impl Monitor {
             "Invalid monitor block"
         );
         let mut state = self.state.lock().unwrap();
+        if self.mute_signal.load(Ordering::Acquire) {
+            clear_pending(&mut state);
+            return Ok(());
+        }
         while state.queued + samples.len() / 2 > 48000 {
             if let Some(block) = state.blocks.pop_front() {
                 state.queued -= block.samples.len() / 2 - block.cursor;
@@ -136,8 +153,13 @@ impl Monitor {
     }
     pub fn status(&self) -> Value {
         let s = self.state.lock().unwrap();
-        json!({"ready":s.ready,"error":s.error,"delivered_frames":s.delivered,"dropped_blocks":s.dropped,"queued_frames":s.queued})
+        json!({"ready":s.ready,"error":s.error,"delivered_frames":s.delivered,"dropped_blocks":s.dropped,"queued_frames":s.queued,"muted":self.mute_signal.load(Ordering::Acquire)})
     }
+}
+fn clear_pending(state: &mut State) {
+    state.dropped += state.blocks.len() as u64;
+    state.blocks.clear();
+    state.queued = 0;
 }
 impl Drop for Monitor {
     fn drop(&mut self) {
@@ -145,5 +167,49 @@ impl Drop for Monitor {
         if let Some(worker) = self.worker.take() {
             let _ = worker.join();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn mute_drops_delayed_voice_and_accepts_fresh_audio_after_unmute() -> Result<()> {
+        // Exercise the real scheduling queue without opening an audio device.
+        let gate = Arc::new(AtomicBool::new(false));
+        let monitor = Monitor {
+            state: Arc::new(Mutex::new(State {
+                blocks: VecDeque::new(),
+                queued: 0,
+                delivered: 0,
+                dropped: 0,
+                ready: true,
+                error: String::new(),
+            })),
+            stop: Arc::new(AtomicBool::new(false)),
+            mute_signal: gate.clone(),
+            worker: None,
+        };
+        monitor.push(&[0.5; 512], 300_000_000)?;
+        assert_eq!(monitor.status()["queued_frames"], 256);
+        gate.store(true, Ordering::Release);
+        monitor.push(&[0.5; 512], 310_000_000)?;
+        assert_eq!(monitor.status()["queued_frames"], 0);
+        assert_eq!(monitor.status()["muted"], true);
+        gate.store(false, Ordering::Release);
+        monitor.push(&[0.25; 512], 320_000_000)?;
+        assert_eq!(monitor.status()["queued_frames"], 256);
+        assert_eq!(
+            monitor
+                .state
+                .lock()
+                .unwrap()
+                .blocks
+                .front()
+                .unwrap()
+                .samples,
+            vec![0.25; 512]
+        );
+        Ok(())
     }
 }

@@ -18,6 +18,6 @@ VSM独自部分は [MIT License](../LICENSE) です。第三者コンポーネ�
 
 Spoutの受信処理は、Spout2公式SDKの共有メモリー・共有テクスチャの通信仕様を参考にRustで実装しています。Spout SDKのC++ライブラリやDLLにはリンクせず、同梱もしません。参照元の著作権・BSD-2-Clauseの条件は [Spout-NOTICE.txt](third-party/Spout-NOTICE.txt) と同梱ライセンスに保持します。
 
-単体動画録画は、WindowsのD3D11で取得した映像とVSM処理済みマイク音声を、Media FoundationでH.264・AACのMP4に保存します。FFmpegやOBSを呼び出す構成ではありません。
+単体動画録画は、WindowsのD3D11で取得したSpout映像と、VSM処理済みマイク音声およびWindowsのプロセスループバック（WASAPI）で取得したVRChatのゲーム音声を、Media FoundationでH.264映像と別々のAAC音声トラックのMP4（およびVRChat音声のM4A）に保存します。FFmpegやOBSを呼び出す構成ではありません。
 
 OBSの録画開始・停止との連動はobs-websocketのプロトコル（JSON over WebSocket）を使います。音声はWindowsの出力デバイス経由でOBSが取り込みます。OBSのコードやライブラリにはリンクしません。

@@ -6,11 +6,16 @@ use std::{
     fs,
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
+    thread::{self, JoinHandle},
 };
 use vsm_core::wave;
-use vsm_video::{AudioSink, Recorder, VideoConfig, VideoFrame, VideoSource};
+use vsm_video::{
+    AudioRecorder, AudioReport, AudioSink, Recorder, VideoConfig, VideoFrame, VideoReport,
+    VideoSource,
+};
 
 const DELIVERY_DELAY_NS: i64 = 300_000_000;
+const SENDER_ENDED: &str = "Spout映像送信元が終了しました";
 pub type VideoOutput = Arc<dyn Fn(&[f32], i64) + Send + Sync>;
 
 fn settings(value: &Value) -> Result<Value> {
@@ -19,6 +24,12 @@ fn settings(value: &Value) -> Result<Value> {
         .get("enabled")
         .and_then(Value::as_bool)
         .unwrap_or(false);
+    let follow_spout_recording = match value.get("follow_spout_recording") {
+        None => false,
+        Some(value) => value
+            .as_bool()
+            .context("Spout録画連動はON/OFFで指定してください")?,
+    };
     let sender = value
         .get("sender_name")
         .and_then(Value::as_str)
@@ -46,13 +57,14 @@ fn settings(value: &Value) -> Result<Value> {
         AUTO_SOURCE
     };
     Ok(
-        json!({"enabled":enabled,"sender_name":sender,"fps":fps,"automatic":sender!=SYNTHETIC_SOURCE,"audio_offset_ms":audio_offset_ms}),
+        json!({"enabled":enabled,"sender_name":sender,"fps":fps,"automatic":sender!=SYNTHETIC_SOURCE,"audio_offset_ms":audio_offset_ms,"follow_spout_recording":follow_spout_recording}),
     )
 }
 
 struct Active {
     start: i64,
     staging: PathBuf,
+    game_staging: Option<PathBuf>,
     directory: PathBuf,
     sender_name: String,
 }
@@ -61,10 +73,14 @@ pub struct VideoRecording {
     config: Value,
     settings_path: PathBuf,
     recorder: Option<Recorder>,
+    game_recorder: Option<AudioRecorder>,
+    #[cfg(windows)]
+    game_capture: Option<vsm_live::game_audio::GameAudioCapture>,
+    finalizer: Option<JoinHandle<()>>,
     preview: AutoPreview,
     tap: Arc<Mutex<Option<AudioSink>>>,
     active: Option<Active>,
-    last: Value,
+    last: Arc<Mutex<Value>>,
 }
 
 impl VideoRecording {
@@ -82,20 +98,82 @@ impl VideoRecording {
             config,
             settings_path,
             recorder: None,
+            game_recorder: None,
+            #[cfg(windows)]
+            game_capture: None,
+            finalizer: None,
             preview,
             tap: Arc::new(Mutex::new(None)),
             active: None,
-            last: json!({"active":false,"state":"idle","error":""}),
+            last: Arc::new(Mutex::new(
+                json!({"active":false,"state":"idle","error":""}),
+            )),
         };
         Ok(out)
+    }
+    pub fn wait_saved(&mut self) {
+        if let Some(worker) = self.finalizer.take() {
+            let _ = worker.join();
+        }
     }
     pub fn enabled(&self) -> bool {
         self.config["enabled"] == true
     }
+    pub fn follows_spout(&self) -> bool {
+        self.config["follow_spout_recording"] == true
+    }
+    pub fn ready(&self) -> bool {
+        self.preview.status()["active"] == true
+    }
+    pub fn sender_present(&self) -> Option<bool> {
+        let name = self
+            .active
+            .as_ref()
+            .map(|a| a.sender_name.clone())
+            .unwrap_or_else(|| {
+                self.preview.status()["sender_name"]
+                    .as_str()
+                    .unwrap_or("")
+                    .to_owned()
+            });
+        self.preview.sender_present(&name)
+    }
+    pub fn sender_ended(&self) -> bool {
+        self.recorder
+            .as_ref()
+            .is_some_and(|r| r.status().error.as_deref() == Some(SENDER_ENDED))
+    }
     pub fn recording(&self) -> bool {
         self.recorder.is_some()
     }
+    pub fn finalizing(&self) -> bool {
+        self.finalizer
+            .as_ref()
+            .is_some_and(|worker| !worker.is_finished())
+    }
+    /// This reserves and initiates stop, so the caller can send the exact same
+    /// boundary to the WAV engine. It is not a read-only status accessor.
+    pub fn cutoff(&self, requested: i64) -> i64 {
+        self.recorder
+            .as_ref()
+            .map(|recorder| recorder.request_stop_at(requested))
+            .unwrap_or(requested)
+    }
     pub fn failed(&self) -> bool {
+        #[cfg(windows)]
+        if self
+            .game_capture
+            .as_ref()
+            .is_some_and(|capture| capture.failed())
+        {
+            return true;
+        }
+        if self.game_recorder.as_ref().is_some_and(|r| {
+            let status = r.status();
+            status.error.is_some() || (status.origin_qpc_ns > 0 && !status.active)
+        }) {
+            return true;
+        }
         self.recorder.as_ref().is_some_and(|r| {
             let s = r.status();
             !s.active || s.error.is_some()
@@ -126,8 +204,8 @@ impl VideoRecording {
     }
     pub fn configure(&mut self, value: &Value) -> Result<()> {
         ensure!(
-            !self.recording(),
-            "録画を停止してから映像設定を変更してください"
+            !self.recording() && !self.finalizing(),
+            "録画・保存が完了してから映像設定を変更してください"
         );
         let normalized = settings(value)?;
         let parent = self
@@ -137,7 +215,7 @@ impl VideoRecording {
         fs::create_dir_all(parent)?;
         wave::save_json(&self.settings_path, &normalized)?;
         self.config = normalized;
-        self.last = json!({"active":false,"state":"idle","error":""});
+        *self.last.lock().unwrap() = json!({"active":false,"state":"idle","error":""});
         self.preview.configure(
             self.enabled(),
             self.config["sender_name"] == SYNTHETIC_SOURCE,
@@ -172,7 +250,10 @@ impl VideoRecording {
         })
     }
     pub fn begin(&mut self, root: &Path) -> Result<i64> {
-        ensure!(!self.recording(), "録画中です");
+        ensure!(!self.recording() && !self.finalizing(), "録画・保存中です");
+        if let Some(worker) = self.finalizer.take() {
+            let _ = worker.join();
+        }
         let source = self.source()?;
         let sender_name = match &source {
             VideoSource::Spout { sender_name } => sender_name.clone(),
@@ -185,6 +266,24 @@ impl VideoRecording {
         );
         let requested = vsm_live::clock::now_ns();
         let staging = root.join(format!(".vsm-video-{}-{requested}.mp4", std::process::id()));
+        let game_staging = if matches!(source, VideoSource::Spout { .. }) {
+            Some(root.join(format!(".vsm-game-{}-{requested}.m4a", std::process::id())))
+        } else {
+            None
+        };
+        let game_recorder = game_staging
+            .as_ref()
+            .map(|path| AudioRecorder::prepare(path))
+            .transpose()?;
+        #[cfg(windows)]
+        let game_capture = if let Some(game) = &game_recorder {
+            let sink = game.audio_sink();
+            Some(vsm_live::game_audio::GameAudioCapture::start(Arc::new(
+                move |samples, at| sink.push(samples, at),
+            ))?)
+        } else {
+            None
+        };
         self.preview.suspend(true);
         let recorder = match Recorder::start(
             &staging,
@@ -198,12 +297,21 @@ impl VideoRecording {
         ) {
             Ok(recorder) => recorder,
             Err(error) => {
-                self.last = json!({"active":false,"state":"failed","error":format!("{error:#}")});
+                *self.last.lock().unwrap() =
+                    json!({"active":false,"state":"failed","error":format!("{error:#}")});
                 self.open_preview();
                 return Err(error);
             }
         };
         let at = recorder.status().origin_qpc_ns;
+        if let Some(game) = &game_recorder {
+            if let Err(error) = game.begin_at(at) {
+                *self.last.lock().unwrap() =
+                    json!({"active":false,"state":"failed","error":format!("{error:#}")});
+                self.open_preview();
+                return Err(error);
+            }
+        }
         let started = chrono::Local::now()
             - chrono::Duration::nanoseconds(vsm_live::clock::now_ns().saturating_sub(at));
         let directory = root.join(started.format("%Y%m%d-%H%M%S").to_string());
@@ -216,55 +324,56 @@ impl VideoRecording {
         self.active = Some(Active {
             start: at,
             staging,
+            game_staging,
             directory,
             sender_name,
         });
         self.recorder = Some(recorder);
+        self.game_recorder = game_recorder;
+        #[cfg(windows)]
+        {
+            self.game_capture = game_capture;
+        }
         Ok(at)
     }
     pub fn finish(&mut self, cutoff: i64) -> Result<()> {
+        self.finish_with_reason(cutoff, "standalone_video_stopped")
+    }
+    pub fn finish_with_reason(&mut self, cutoff: i64, reason: &str) -> Result<()> {
         let Some(mut recorder) = self.recorder.take() else {
             return Ok(());
         };
         let active = self.active.take().context("録画保存先が不明です")?;
-        self.last = json!({"active":false,"state":"finalizing","error":""});
-        // The audio engine is still running while this drains the delayed tail.
+        *self.last.lock().unwrap() = json!({"active":false,"state":"finalizing","error":""});
+        let cutoff = recorder.request_stop_at(cutoff);
+        if let Some(game) = &self.game_recorder {
+            game.request_stop_at(cutoff);
+        }
+        // Seal capture while the microphone engine still supplies its delayed tail.
+        // Only the lossless file packaging below runs after this call returns.
         let stopped = recorder.stop_at(cutoff);
         *self.tap.lock().unwrap() = None;
-        let result = (|| -> Result<Value> {
-            let report = stopped?;
-            let manifest = wave::load_json(&active.directory.join("session.json"))
-                .context("音声の保存先を作成できませんでした。動画は一時ファイルに残っています")?;
-            ensure!(
-                manifest["recording_start_qpc_ns"].as_i64() == Some(active.start),
-                "音声と動画の収録開始が一致しません"
-            );
-            let destination = active.directory.join("video.mp4");
-            ensure!(!destination.exists(), "動画の保存先が既に存在します");
-            fs::rename(&active.staging, &destination)?;
-            let audio_offset_ms = report.audio_offset_ns / 1_000_000;
-            let mut metadata = serde_json::to_value(report)?;
-            metadata["audio_offset_ms"] = json!(audio_offset_ms);
-            metadata["path"] = json!("video.mp4");
-            metadata["sender_name"] = json!(active.sender_name);
-            metadata["timeline"] = json!("source_capture_qpc");
-            metadata["monitor_delivery_delay_removed_ns"] = json!(DELIVERY_DELAY_NS);
-            metadata["preroll_included"] = json!(false);
-            metadata["audio"] = json!("VSM processed microphone only");
-            metadata["status"] = json!("saved");
-            wave::save_json(&active.directory.join("video.json"), &metadata)?;
-            Ok(
-                json!({"active":false,"state":"saved","error":metadata["warning"].as_str().unwrap_or(""),"path":destination,"frames":metadata["video_frames"],"report":metadata}),
-            )
-        })();
-        self.last = match &result {
-            Ok(report) => report.clone(),
-            Err(error) => {
-                json!({"active":false,"state":"failed","error":format!("{error:#}"),"path":active.staging})
-            }
-        };
+        #[cfg(windows)]
+        let game_capture = self.game_capture.take().map(|capture| capture.status());
+        #[cfg(not(windows))]
+        let game_capture: Option<Value> = None;
+        let game_stopped = self
+            .game_recorder
+            .take()
+            .map(|mut game| game.stop_at(cutoff));
+        let last = self.last.clone();
+        let reason = reason.to_owned();
+        self.finalizer = Some(thread::Builder::new().name("vsm-video-save".into()).spawn(move || {
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> Result<Value> {
+                save_recording(&active, stopped, game_stopped, game_capture, &reason)
+            })).unwrap_or_else(|_| Err(anyhow::anyhow!("動画の保存処理が異常終了しました")));
+            *last.lock().unwrap() = match result {
+                Ok(report) => report,
+                Err(error) => json!({"active":false,"state":"failed","error":format!("{error:#}"),"path":active.staging}),
+            };
+        })?);
         self.open_preview();
-        result.map(|_| ())
+        Ok(())
     }
     pub fn status(&self) -> Value {
         let mut out = self.config.clone();
@@ -285,6 +394,13 @@ impl VideoRecording {
             } else {
                 "failed"
             });
+            // The OFF detector seals this recording after confirming sender
+            // removal. Do not flash a save-failure message during that interval.
+            if self.follows_spout() && self.sender_ended() {
+                status["active"] = json!(true);
+                status["state"] = json!("recording");
+                status["error"] = Value::Null;
+            }
             status["path"] = self
                 .active
                 .as_ref()
@@ -293,12 +409,13 @@ impl VideoRecording {
             status
         } else {
             if self.enabled()
-                && !["saved", "failed"].contains(&self.last["state"].as_str().unwrap_or(""))
+                && !["saved", "failed", "finalizing"]
+                    .contains(&self.last.lock().unwrap()["state"].as_str().unwrap_or(""))
                 && connection["active"] != true
             {
                 json!({"active":false,"state":"waiting","error":connection["error"].as_str().unwrap_or("")})
             } else {
-                self.last.clone()
+                self.last.lock().unwrap().clone()
             }
         };
         out["preview"] = connection;
@@ -312,6 +429,123 @@ impl VideoRecording {
             .and_then(Recorder::latest_frame)
             .or_else(|| self.preview.frame())
     }
+}
+
+impl Drop for VideoRecording {
+    fn drop(&mut self) {
+        if self.recording() {
+            let _ = self.finish(vsm_live::clock::now_ns());
+        }
+        self.wait_saved();
+    }
+}
+
+fn save_recording(
+    active: &Active,
+    stopped: Result<VideoReport>,
+    game_stopped: Option<Result<AudioReport>>,
+    game_capture: Option<Value>,
+    reason: &str,
+) -> Result<Value> {
+    let mut report = stopped?;
+    if reason == "spout_output_off" && report.warning.as_deref() == Some(SENDER_ENDED) {
+        report.warning = None;
+    }
+    let manifest = wave::load_json(&active.directory.join("session.json"))
+        .context("音声の保存先を作成できませんでした。動画は一時ファイルに残っています")?;
+    ensure!(
+        manifest["recording_start_qpc_ns"].as_i64() == Some(active.start),
+        "音声と動画の収録開始が一致しません"
+    );
+    let destination = active.directory.join("video.mp4");
+    ensure!(!destination.exists(), "動画の保存先が既に存在します");
+    let mut game = None;
+    let mut failed_game = None;
+    if let Some(game_path) = &active.game_staging {
+        let sidecar = active.directory.join("vrchat-audio.m4a");
+        let mut retained_sidecar = false;
+        let result = (|| -> Result<AudioReport> {
+            let game = game_stopped.context("VRChat音声の保存結果がありません")??;
+            if let Some(capture) = &game_capture {
+                ensure!(
+                    capture["error"].is_null(),
+                    "VRChat音声の取得に失敗しました：{}",
+                    capture["error"]
+                );
+            }
+            ensure!(
+                game.origin_qpc_ns == active.start && game.end_qpc_ns == report.end_qpc_ns,
+                "VRChat音声と動画の収録時刻が一致しません"
+            );
+            vsm_video::mp4_tracks::publish_complete(game_path, &sidecar)?;
+            retained_sidecar = true;
+            vsm_video::mp4_tracks::add_audio_track(&active.staging, &sidecar, &destination)?;
+            Ok(game)
+        })();
+        match result {
+            Ok(saved) => game = Some(saved),
+            Err(error) => {
+                let error = format!("{error:#}");
+                let warning = format!(
+                    "VRChat音声を保存できませんでした。映像とマイク音声のみ保存しました：{error}"
+                );
+                report.warning = Some(match report.warning.take() {
+                    Some(previous) => format!("{previous} / {warning}"),
+                    None => warning,
+                });
+                // Keep any acquired game data explicitly marked as failed. A
+                // failed partial sidecar is never advertised as a second track.
+                let mut detail = json!({"status":"failed", "error":error});
+                if retained_sidecar {
+                    detail["path"] = json!("vrchat-audio.m4a");
+                } else if game_path.exists() {
+                    let partial = active.directory.join("vrchat-audio.partial.m4a");
+                    if vsm_video::mp4_tracks::publish_complete(game_path, &partial).is_ok() {
+                        detail["path"] = json!("vrchat-audio.partial.m4a");
+                    } else {
+                        detail["staging_path"] = json!(game_path);
+                    }
+                }
+                failed_game = Some(detail);
+                vsm_video::mp4_tracks::publish_complete(&active.staging, &destination)?;
+            }
+        }
+    } else {
+        vsm_video::mp4_tracks::publish_complete(&active.staging, &destination)?;
+    }
+    let audio_offset_ms = report.audio_offset_ns / 1_000_000;
+    let mut metadata = serde_json::to_value(report)?;
+    metadata["audio_offset_ms"] = json!(audio_offset_ms);
+    metadata["path"] = json!("video.mp4");
+    metadata["sender_name"] = json!(active.sender_name);
+    metadata["timeline"] = json!("source_capture_qpc");
+    metadata["monitor_delivery_delay_removed_ns"] = json!(DELIVERY_DELAY_NS);
+    metadata["preroll_included"] = json!(false);
+    metadata["audio"] = json!(if game.is_some() {
+        "VSM microphone and VRChat audio in separate tracks"
+    } else {
+        "VSM processed microphone only"
+    });
+    metadata["audio_tracks"] = json!(if game.is_some() { 2 } else { 1 });
+    if let Some(game) = game {
+        metadata["game_audio"] = serde_json::to_value(game)?;
+        metadata["game_audio"]["path"] = json!("vrchat-audio.m4a");
+        metadata["game_audio"]["status"] = json!("saved");
+    } else if let Some(failed) = failed_game {
+        metadata["game_audio"] = failed;
+    }
+    if active.game_staging.is_some() {
+        metadata["game_audio_capture"] = json!(game_capture);
+    }
+    metadata["status"] = json!("saved");
+    metadata["stop_reason"] = json!(reason);
+    wave::save_json(&active.directory.join("video.json"), &metadata)?;
+    if metadata["audio_tracks"] == 2 {
+        let _ = fs::remove_file(&active.staging);
+    }
+    Ok(
+        json!({"active":false,"state":"saved","error":metadata["warning"].as_str().unwrap_or(""),"path":destination,"frames":metadata["video_frames"],"report":metadata}),
+    )
 }
 
 pub fn thumbnail(frame: &VideoFrame) -> Option<Value> {
@@ -379,6 +613,199 @@ pub fn bitmap(frame: &VideoFrame) -> Option<Bitmap> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    mod saving {
+        use super::*;
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        struct TestRoot(PathBuf);
+        impl Drop for TestRoot {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+
+        fn native_take() -> Result<(TestRoot, Active, VideoReport, AudioReport)> {
+            let root = TestRoot(std::env::temp_dir().join(format!(
+                "vsm-video-save-{}-{}",
+                std::process::id(),
+                SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos()
+            )));
+            fs::create_dir(&root.0)?;
+            let staging = root.0.join("primary.mp4");
+            let game_staging = root.0.join("game.m4a");
+            let mut game = AudioRecorder::prepare(&game_staging)?;
+            let mut recorder = Recorder::start(
+                &staging,
+                VideoConfig {
+                    source: VideoSource::Synthetic {
+                        width: 128,
+                        height: 72,
+                    },
+                    fps: 30,
+                    bitrate: 500_000,
+                    start_qpc_ns: 0,
+                    audio_offset_ns: 0,
+                },
+            )?;
+            let start = recorder.status().origin_qpc_ns;
+            game.begin_at(start)?;
+            for first in (0..12_000).step_by(480) {
+                let at = start + first * 1_000_000_000 / 48_000;
+                while vsm_video::now_ns() < at + 10_000_000 {
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                }
+                recorder.audio_sink().push(&[0.125; 960], at)?;
+                game.audio_sink().push(&[-0.0625; 960], at)?;
+            }
+            let cutoff = start + 250_000_000;
+            game.request_stop_at(cutoff);
+            let video_report = recorder.stop_at(cutoff)?;
+            let game_report = game.stop_at(cutoff)?;
+            let directory = root.0.join("take");
+            fs::create_dir(&directory)?;
+            wave::save_json(
+                &directory.join("session.json"),
+                &json!({
+                    "kind":"native_obs_ring_take", "status":"stopped", "config":{},
+                    "recording_start_qpc_ns":start, "recording_stop_qpc_ns":cutoff,
+                }),
+            )?;
+            let active = Active {
+                start,
+                staging,
+                game_staging: Some(game_staging),
+                directory,
+                sender_name: "VRCSender1".into(),
+            };
+            Ok((root, active, video_report, game_report))
+        }
+
+        #[test]
+        fn game_audio_failures_preserve_a_playable_microphone_video() -> Result<()> {
+            for failure in ["capture", "aac", "timestamp", "remux"] {
+                let (_root, active, video, mut game) = native_take()?;
+                let primary = fs::read(&active.staging)?;
+                let expected_error = match failure {
+                    "capture" => "injected capture failure",
+                    "aac" => "injected AAC failure",
+                    "timestamp" => {
+                        game.end_qpc_ns -= 1;
+                        "時刻が一致"
+                    }
+                    "remux" => {
+                        // Publishing the sidecar succeeds, then the MP4 parser
+                        // rejects it during remux; no product hook is needed.
+                        fs::write(active.game_staging.as_ref().unwrap(), b"invalid game AAC")?;
+                        "Invalid MP4"
+                    }
+                    _ => unreachable!(),
+                };
+                let game_bytes = fs::read(active.game_staging.as_ref().unwrap())?;
+                let capture = if failure == "capture" {
+                    json!({"state":"failed", "error":"injected capture failure"})
+                } else {
+                    json!({"state":"stopped", "error":null})
+                };
+                let game_result = if failure == "aac" {
+                    Err(anyhow::anyhow!("injected AAC failure"))
+                } else {
+                    Ok(game)
+                };
+                let saved = save_recording(
+                    &active,
+                    Ok(video),
+                    Some(game_result),
+                    Some(capture.clone()),
+                    "standalone_video_failed",
+                )?;
+                assert_eq!(saved["state"], "saved");
+                assert!(saved["error"].as_str().unwrap().contains(expected_error));
+                let metadata = wave::load_json(&active.directory.join("video.json"))?;
+                assert_eq!(metadata["audio_tracks"], 1);
+                assert_eq!(metadata["game_audio"]["status"], "failed");
+                assert!(
+                    metadata["game_audio"]["error"]
+                        .as_str()
+                        .unwrap()
+                        .contains(expected_error)
+                );
+                assert_eq!(metadata["game_audio_capture"], capture);
+                let retained = if failure == "remux" {
+                    "vrchat-audio.m4a"
+                } else {
+                    "vrchat-audio.partial.m4a"
+                };
+                assert_eq!(metadata["game_audio"]["path"], retained);
+                assert_eq!(fs::read(active.directory.join(retained))?, game_bytes);
+                assert!(!active.game_staging.as_ref().unwrap().exists());
+                let path = vsm_core::session::video_path(&active.directory)?;
+                assert_eq!(fs::read(&path)?, primary);
+                assert_eq!(
+                    vsm_core::session::inspect(&active.directory)?["has_game_audio"],
+                    false
+                );
+                let decoded = vsm_video::decode_check(&active.directory.join("video.mp4"))?;
+                assert!(decoded.video_frames > 0 && decoded.audio_nonzero_samples > 0);
+            }
+            Ok(())
+        }
+
+        #[test]
+        fn normal_game_audio_save_keeps_two_tracks_and_a_sidecar() -> Result<()> {
+            let (_root, active, video, game) = native_take()?;
+            let sidecar = fs::read(active.game_staging.as_ref().unwrap())?;
+            let saved = save_recording(
+                &active,
+                Ok(video),
+                Some(Ok(game)),
+                Some(json!({"state":"stopped", "error":null})),
+                "spout_output_off",
+            )?;
+            assert_eq!(saved["state"], "saved");
+            assert_eq!(saved["report"]["audio_tracks"], 2);
+            assert_eq!(saved["report"]["game_audio"]["status"], "saved");
+            assert_eq!(
+                fs::read(active.directory.join("vrchat-audio.m4a"))?,
+                sidecar
+            );
+            assert_eq!(
+                vsm_core::session::inspect(&active.directory)?["has_game_audio"],
+                true
+            );
+            assert!(vsm_video::decode_check(&active.directory.join("video.mp4"))?.video_frames > 0);
+            Ok(())
+        }
+
+        #[test]
+        fn saving_never_replaces_an_existing_video_or_sidecar() -> Result<()> {
+            for existing in ["video.mp4", "vrchat-audio.m4a"] {
+                let (_root, active, video, game) = native_take()?;
+                let primary = fs::read(&active.staging)?;
+                let game_bytes = fs::read(active.game_staging.as_ref().unwrap())?;
+                fs::write(active.directory.join(existing), b"existing user data")?;
+                let _ = save_recording(&active, Ok(video), Some(Ok(game)), None, "studio");
+                assert_eq!(
+                    fs::read(active.directory.join(existing))?,
+                    b"existing user data"
+                );
+                if active.staging.exists() {
+                    assert_eq!(fs::read(&active.staging)?, primary);
+                } else {
+                    assert_eq!(fs::read(active.directory.join("video.mp4"))?, primary);
+                }
+                let retained_game = if active.game_staging.as_ref().unwrap().exists() {
+                    active.game_staging.as_ref().unwrap().clone()
+                } else {
+                    active.directory.join("vrchat-audio.partial.m4a")
+                };
+                assert_eq!(fs::read(retained_game)?, game_bytes);
+            }
+            Ok(())
+        }
+    }
+
     #[test]
     fn product_video_settings_are_always_vrchat_while_fixture_is_preserved() {
         for sender in ["", "OBS", "VRCSender1", "__vsm_vrchat_auto"] {
@@ -389,6 +816,22 @@ mod tests {
         let value = settings(&json!({"sender_name":SYNTHETIC_SOURCE})).unwrap();
         assert_eq!(value["sender_name"], SYNTHETIC_SOURCE);
         assert_eq!(value["automatic"], false);
+    }
+
+    #[test]
+    fn spout_follow_is_opt_in_and_requires_a_boolean() {
+        assert_eq!(
+            settings(&json!({})).unwrap()["follow_spout_recording"],
+            false
+        );
+        for enabled in [false, true] {
+            let value = settings(&json!({"follow_spout_recording":enabled})).unwrap();
+            assert_eq!(value["follow_spout_recording"], enabled);
+            assert_eq!(settings(&value).unwrap(), value);
+        }
+        for invalid in [json!(null), json!(1), json!("true"), json!([])] {
+            assert!(settings(&json!({"follow_spout_recording":invalid})).is_err());
+        }
     }
 
     #[test]

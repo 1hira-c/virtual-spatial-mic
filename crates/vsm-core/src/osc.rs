@@ -1,4 +1,5 @@
-use anyhow::{Result, bail, ensure};
+use anyhow::{Context, Result, bail, ensure};
+use base64::{Engine as _, engine::general_purpose::STANDARD};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -80,6 +81,75 @@ pub fn decode_osc(bytes: &[u8]) -> Result<Vec<Message>> {
     decode(bytes, &mut result, 0)?;
     Ok(result)
 }
+
+/// Parse a retained UDP datagram or a validated scalar OSCQuery response.
+pub fn event_messages(row: &Value) -> Result<Vec<Message>> {
+    match row["kind"].as_str() {
+        Some("udp") => decode_osc(
+            &STANDARD.decode(
+                row["datagram_base64"]
+                    .as_str()
+                    .context("Missing OSC datagram")?,
+            )?,
+        ),
+        Some("snapshot") => {
+            if let Some(start) = row.get("request_start_ns") {
+                let start = start.as_i64().context("Invalid snapshot request time")?;
+                if let Some(received) = row["receive_time_ns"].as_i64() {
+                    ensure!(start <= received, "Snapshot request follows its response");
+                }
+            }
+            let body: Value =
+                serde_json::from_str(row["body"].as_str().context("Missing HTTP body")?)?;
+            let address = row["address"]
+                .as_str()
+                .context("Missing snapshot address")?;
+            let types = live_types();
+            let kind = types.get(address).context("Unknown OSC address")?;
+            let response_kind = body["TYPE"].as_str();
+            let type_matches = if kind == "T" {
+                matches!(response_kind, Some("T" | "F"))
+            } else {
+                response_kind == Some(kind.as_str())
+            };
+            ensure!(
+                body["FULL_PATH"].as_str() == Some(address)
+                    && type_matches
+                    && body["ACCESS"].as_u64().unwrap_or(0) & 1 != 0,
+                "Invalid OSCQuery response"
+            );
+            let values = body["VALUE"]
+                .as_array()
+                .context("Missing OSCQuery values")?;
+            ensure!(values.len() == 1, "Invalid scalar response");
+            let tag = match kind.as_str() {
+                "T" => if values[0].as_bool().context("Invalid boolean")? {
+                    ",T"
+                } else {
+                    ",F"
+                }
+                .into(),
+                "s" => {
+                    ensure!(values[0].is_string(), "Invalid OSC string");
+                    ",s".into()
+                }
+                _ => {
+                    ensure!(
+                        values[0].as_f64().is_some_and(f64::is_finite),
+                        "Invalid scalar"
+                    );
+                    format!(",{kind}")
+                }
+            };
+            Ok(vec![Message {
+                address: address.into(),
+                typetag: tag,
+                values: values.clone(),
+            }])
+        }
+        _ => bail!("Not an OSC event"),
+    }
+}
 pub fn live_types() -> BTreeMap<String, String> {
     let mut result = BTreeMap::new();
     for (address, typetag) in [
@@ -107,7 +177,14 @@ pub fn live_types() -> BTreeMap<String, String> {
     ] {
         result.insert(format!("/avatar/parameters/{name}"), "f".into());
     }
-    for name in ["ScaleModified", "Grounded", "InStation", "Seated", "AFK"] {
+    for name in [
+        "ScaleModified",
+        "Grounded",
+        "InStation",
+        "Seated",
+        "AFK",
+        "MuteSelf",
+    ] {
         result.insert(format!("/avatar/parameters/{name}"), "T".into());
     }
     for name in ["VRMode", "TrackingType"] {

@@ -5,7 +5,7 @@ use crate::{
         AudioClock, AudioQueue, VideoPacer, VideoTimeline, audio_drain_deadline_ns,
         audio_output_bounds, audio_relative_time_ns, ns_to_frames, video_duration_100ns,
     },
-    now_ns, pixels,
+    now_ns, pixels, reserve_video_cutoff,
     spout::Receiver,
 };
 use anyhow::{Context, Result, ensure};
@@ -232,19 +232,24 @@ impl Encoder {
             // https://learn.microsoft.com/windows/win32/medfound/mpeg-4-file-sink
             let writer = MFCreateSinkWriterFromURL(PCWSTR(filename.as_ptr()), None, &attributes)
                 .context("Windows MP4 writer unavailable")?;
-            let output = MFCreateMediaType()?;
-            output.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)?;
-            output.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_H264)?;
-            output.SetUINT32(&MF_MT_AVG_BITRATE, bitrate)?;
-            video_attributes(&output, width, height, fps)?;
-            let video = writer.AddStream(&output)?;
-            let input = MFCreateMediaType()?;
-            input.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)?;
-            input.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_NV12)?;
-            video_attributes(&input, width, height, fps)?;
-            writer
-                .SetInputMediaType(video, &input, None)
-                .context("Windows H.264 encoder unavailable")?;
+            let video = if width > 0 && height > 0 {
+                let output = MFCreateMediaType()?;
+                output.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)?;
+                output.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_H264)?;
+                output.SetUINT32(&MF_MT_AVG_BITRATE, bitrate)?;
+                video_attributes(&output, width, height, fps)?;
+                let video = writer.AddStream(&output)?;
+                let input = MFCreateMediaType()?;
+                input.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)?;
+                input.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_NV12)?;
+                video_attributes(&input, width, height, fps)?;
+                writer
+                    .SetInputMediaType(video, &input, None)
+                    .context("Windows H.264 encoder unavailable")?;
+                video
+            } else {
+                u32::MAX
+            };
             let output = MFCreateMediaType()?;
             output.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Audio)?;
             output.SetGUID(&MF_MT_SUBTYPE, &MFAudioFormat_AAC)?;
@@ -577,10 +582,13 @@ fn run(
             config.audio_offset_ns,
         );
         if failure.is_none() {
-            if let Some(error) = status.lock().unwrap().error.clone() {
+            let error = status.lock().unwrap().error.clone();
+            if let Some(error) = error {
                 failure = Some(error);
-                cutoff = Some(now);
-                drain_until = audio_drain_deadline_ns(now, now, config.audio_offset_ns);
+                let at = reserve_video_cutoff(status, now);
+                queue.stop_at(at);
+                cutoff = Some(at);
+                drain_until = audio_drain_deadline_ns(now, at, config.audio_offset_ns);
             }
         }
         // Drain available audio before expensive 4K readback/conversion/encode.
@@ -658,11 +666,12 @@ fn run(
                 }
                 Err(error) => {
                     let error = error.to_string();
+                    let at = reserve_video_cutoff(status, now_ns());
                     status.lock().unwrap().error = Some(error.clone());
                     failure = Some(error);
-                    let at = now_ns();
-                    cutoff = Some(cutoff.map_or(at, |previous| previous.min(at)));
-                    drain_until = audio_drain_deadline_ns(at, at, config.audio_offset_ns);
+                    queue.stop_at(at);
+                    cutoff = Some(at);
+                    drain_until = audio_drain_deadline_ns(now_ns(), at, config.audio_offset_ns);
                 }
             }
             max_video_processing_ns = max_video_processing_ns
@@ -894,4 +903,135 @@ pub fn decode_check(path: &Path) -> Result<DecodeReport> {
         }
     }
     Ok(report)
+}
+
+/// Warm the native AAC encoder before video chooses its common clock origin.
+pub(super) fn prepare_audio(path: &Path) -> Result<crate::AudioRecorder> {
+    let queue = Arc::new(AudioQueue::default());
+    let status = Arc::new(Mutex::new(VideoStatus::default()));
+    let (worker_queue, worker_status) = (queue.clone(), status.clone());
+    let path = path.to_owned();
+    let (ready_tx, ready_rx) = mpsc::sync_channel(1);
+    let worker = thread::Builder::new()
+        .name("vsm-game-aac".into())
+        .spawn(move || {
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(
+                || -> Result<crate::AudioReport> {
+                    let _com = Com::open()?;
+                    let _media = Media::open()?;
+                    let mut encoder = Encoder::create(&path, 0, 0, 30, 0)?;
+                    let _ = ready_tx.send(Ok(()));
+                    let origin = loop {
+                        ensure!(
+                            worker_queue.stop().is_none(),
+                            "Audio recording cancelled before start"
+                        );
+                        let origin = worker_status.lock().unwrap().origin_qpc_ns;
+                        if origin > 0 {
+                            break origin;
+                        }
+                        thread::sleep(Duration::from_millis(5));
+                    };
+                    let mut stop_seen = None;
+                    let mut last_packet_end = None;
+                    let mut timestamp_gap_count = 0;
+                    loop {
+                        if let Some(error) = worker_status.lock().unwrap().error.clone() {
+                            anyhow::bail!(error);
+                        }
+                        let cutoff = worker_queue.stop().map(|at| at.max(origin));
+                        if cutoff.is_some() {
+                            stop_seen.get_or_insert_with(Instant::now);
+                        }
+                        if let Some((at, frames)) = worker_queue.front_timing() {
+                            // Keep one second before committing game samples. This lets
+                            // confirmed Spout OFF retain its first observed cutoff.
+                            if cutoff.is_none() && at > now_ns().saturating_sub(1_000_000_000) {
+                                worker_queue.wait_until_due(Duration::from_millis(10));
+                                continue;
+                            }
+                            let packet = worker_queue
+                                .pop()
+                                .expect("Single game audio queue consumer");
+                            if frames > 0 {
+                                if last_packet_end
+                                    .is_some_and(|end: i64| (packet.at - end).abs() > 50_000_000)
+                                {
+                                    // Silent/non-rendering intervals are real gaps, not
+                                    // sample-clock drift. Keep their absolute QPC location.
+                                    encoder.audio_clock = AudioClock::default();
+                                    timestamp_gap_count += 1;
+                                }
+                                last_packet_end =
+                                    Some(packet.at + frames as i64 * 1_000_000_000 / 48000);
+                                encoder.audio(&packet.samples, packet.at, origin, cutoff, 0)?;
+                            }
+                        } else if cutoff.is_none() {
+                            // No-render streams can produce no packets at all. Fill only
+                            // the committed past, keeping the hold window for late data.
+                            let due =
+                                ns_to_frames((now_ns() - origin - 1_000_000_000).max(0)) as u64;
+                            encoder.silence_until(due)?;
+                            worker_queue.wait(Duration::from_millis(10));
+                        } else if stop_seen
+                            .is_some_and(|seen| seen.elapsed() >= Duration::from_millis(350))
+                        {
+                            break;
+                        } else {
+                            worker_queue.wait(Duration::from_millis(5));
+                        }
+                        let stats = worker_queue.stats();
+                        let mut state = worker_status.lock().unwrap();
+                        state.audio_frames = encoder.audio_frames;
+                        state.end_qpc_ns = cutoff;
+                        state.queued_audio_frames = stats.frames;
+                        state.peak_audio_queue_frames = stats.peak;
+                        state.audio_queue_rejected_frames = stats.rejected;
+                    }
+                    let cutoff = worker_queue.stop().unwrap().max(origin);
+                    let limit = ns_to_frames(cutoff - origin) as u64;
+                    ensure!(
+                        encoder.audio_frames <= limit,
+                        "Game audio was committed beyond the recording cutoff"
+                    );
+                    encoder.silence_until(limit)?;
+                    encoder.finish()?;
+                    let stats = worker_queue.stats();
+                    ensure!(
+                        stats.rejected == 0,
+                        "VRChat音声の保存キューが上限に達しました"
+                    );
+                    Ok(crate::AudioReport {
+                        origin_qpc_ns: origin,
+                        end_qpc_ns: cutoff,
+                        audio_frames: encoder.audio_frames,
+                        peak_audio_queue_frames: stats.peak,
+                        max_audio_jitter_frames: encoder.audio_clock.max_jitter_frames,
+                        audio_clock_adjustment_frames: encoder.audio_clock.adjusted_frames,
+                        timestamp_gap_count,
+                        audio_codec: "AAC",
+                    })
+                },
+            ))
+            .unwrap_or_else(|_| Err(anyhow::anyhow!("Game audio encoder panicked")));
+            worker_queue.close();
+            let mut state = worker_status.lock().unwrap();
+            state.active = false;
+            if let Err(error) = &result {
+                state.error = Some(format!("{error:#}"));
+                let _ = ready_tx.send(Err(format!("{error:#}")));
+            }
+            result
+        })?;
+    match ready_rx.recv_timeout(Duration::from_secs(20)) {
+        Ok(Ok(())) => Ok(crate::AudioRecorder {
+            sink: AudioSink { queue, status },
+            worker: Some(worker),
+        }),
+        other => {
+            queue.stop_at(now_ns());
+            let _ = worker.join();
+            anyhow::bail!("Could not start game audio encoder: {other:?}")
+        }
+    }
 }

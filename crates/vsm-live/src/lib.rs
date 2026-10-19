@@ -11,3 +11,9 @@ pub mod ring;
 pub mod wasapi;
 #[cfg(windows)]
 mod windows_dnssd;
+
+#[cfg(windows)]
+mod vrchat_audio;
+
+#[cfg(windows)]
+pub mod game_audio;

@@ -1,6 +1,9 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod preview;
+#[cfg(test)]
+mod spout_integration_tests;
+mod spout_recording;
 mod video;
 mod video_connection;
 
@@ -14,6 +17,7 @@ use std::{
         atomic::{AtomicBool, Ordering},
     },
     thread::{self, JoinHandle},
+    time::Duration,
 };
 use tauri::{Manager, State};
 use tauri_plugin_dialog::DialogExt;
@@ -43,6 +47,7 @@ struct Studio {
     settings_path: PathBuf,
     fixture: Value,
     engine: Option<Engine>,
+    input_device: Value,
     monitor: Arc<Mutex<Option<Monitor>>>,
     render: Option<Render>,
     sessions: HashSet<PathBuf>,
@@ -53,6 +58,8 @@ struct Studio {
     obs_link: Option<ObsLink>,
     obs: ObsRecording,
     video: video::VideoRecording,
+    spout: spout_recording::SpoutRecording,
+    closing: Arc<AtomicBool>,
 }
 impl Studio {
     fn authorize(&self, path: &str) -> Result<PathBuf> {
@@ -76,18 +83,121 @@ impl Studio {
             .as_ref()
             .is_some_and(|l| l.status()["state"] == "connected")
     }
+    fn begin_video(&mut self, source: &str) -> Result<()> {
+        ensure!(self.running(), "先に入力を有効にしてください");
+        ensure!(
+            self.obs_settings["enabled"] != true,
+            "単体で動画を録るときは、OBS連携をOFFにしてください"
+        );
+        let engine = self.engine.as_ref().unwrap();
+        let status = engine.status();
+        ensure!(
+            status["recording"] != true && status["gain_locked"] != true,
+            "収録・保存が完了してから録画を開始してください"
+        );
+        let root = PathBuf::from(self.config["output_root"].as_str().unwrap());
+        let started = self.video.begin(&root)?;
+        let name = self.video.recording_name();
+        if let Err(error) = engine.command(json!({"event":"recording_started","source":source,"qpc_ns":started,"recording_name":name,"video_path":"video.mp4"})) {
+            let _ = self.video.finish(vsm_live::clock::now_ns());
+            return Err(error);
+        }
+        self.spout.recording_started();
+        Ok(())
+    }
     fn stop_video(&mut self, cutoff: i64) -> Result<()> {
+        self.stop_video_with_reason(cutoff, "standalone_video_stopped")
+    }
+    fn stop_video_with_reason(&mut self, cutoff: i64, reason: &str) -> Result<()> {
         if !self.video.recording() {
             return Ok(());
         }
-        let command = self.engine.as_ref().map(|engine| engine.command(json!({"event":"recording_stopped","source":"studio","qpc_ns":cutoff,"video_path":"video.mp4","stop_reason":"standalone_video_stopped"}))).transpose();
-        let finalized = self.video.finish(cutoff);
+        let cutoff = self.video.cutoff(cutoff);
+        let command = self.engine.as_ref().map(|engine| engine.command(json!({"event":"recording_stopped","source":"studio","qpc_ns":cutoff,"video_path":"video.mp4","stop_reason":reason}))).transpose();
+        let finalized = self.video.finish_with_reason(cutoff, reason);
         finalized?;
         command.map(|_| ())
     }
+    fn reconcile_spout(&mut self, at: i64, present: Option<bool>, ready: bool) {
+        if self.closing.load(Ordering::Relaxed) {
+            return;
+        }
+        let allowed = self.video.follows_spout()
+            && self.video.enabled()
+            && self.running()
+            && self.obs_settings["enabled"] != true;
+        // The recording receiver checks the actual sender registry each read.
+        // Its explicit sender-ended result is newer than the inventory cache;
+        // once that receiver has ended, a returned sender belongs to a new take.
+        let present = if allowed && self.video.sender_ended() {
+            Some(false)
+        } else {
+            present
+        };
+        let idle = self.engine.as_ref().is_some_and(|engine| {
+            let status = engine.status();
+            status["recording"] != true
+                && status["gain_locked"] != true
+                && status["archive_state"] != "failed"
+        });
+        let action = self.spout.sample(
+            at,
+            allowed,
+            present,
+            ready && idle && !self.video.finalizing(),
+            self.video.recording(),
+        );
+        match action {
+            Some(spout_recording::Action::Start) => {
+                if let Err(error) = self.begin_video("spout") {
+                    self.spout.start_failed(format!("{error:#}"));
+                }
+            }
+            Some(spout_recording::Action::Stop { cutoff_ns }) => {
+                if let Err(error) = self.stop_video_with_reason(cutoff_ns, "spout_output_off") {
+                    self.spout.stop_failed(format!("{error:#}"));
+                }
+            }
+            None => {}
+        }
+        // A sender disappearing is given time to reach the OFF debounce above.
+        // Other failures seal the take once and require another OFF→ON/arming.
+        let expected_end = allowed && self.video.sender_ended() && present != Some(true);
+        if self.video.recording()
+            && (!self.running()
+                || (self.video.failed() && !expected_end)
+                || self
+                    .engine
+                    .as_ref()
+                    .is_some_and(|e| e.status()["archive_state"] == "failed"))
+        {
+            self.spout.recording_failed();
+            let _ = self.stop_video_with_reason(at, "standalone_video_failed");
+        }
+    }
+    fn spout_status(&self) -> Value {
+        let state = if !self.video.follows_spout() || !self.video.enabled() {
+            "off"
+        } else if self.obs_settings["enabled"] == true {
+            "obs_blocked"
+        } else if !self.running() {
+            "input_waiting"
+        } else if self.video.recording() {
+            "recording"
+        } else if self.spout.error().is_some() {
+            "failed"
+        } else if self.spout.waiting_for_off() {
+            "paused"
+        } else {
+            "waiting"
+        };
+        json!({"state":state,"error":self.spout.error().unwrap_or("")})
+    }
     fn close(&mut self) {
+        self.closing.store(true, Ordering::Relaxed);
         self.obs_link.take();
         let _ = self.stop_video(vsm_live::clock::now_ns());
+        self.video.wait_saved();
         self.render.take();
         self.engine.take();
         self.monitor.lock().unwrap().take();
@@ -114,26 +224,24 @@ fn plain(path: &Path) -> String {
 
 #[tauri::command]
 fn studio_status(state: State<Shared>, app: tauri::AppHandle) -> CommandResult<Value> {
-    let mut s = state.lock().map_err(err)?;
-    if s.video.recording()
-        && (!s.running()
-            || s.video.failed()
-            || s.engine
-                .as_ref()
-                .is_some_and(|e| e.status()["archive_state"] == "failed"))
-    {
-        let _ = s.stop_video(vsm_live::clock::now_ns());
-    }
+    let s = state.lock().map_err(err)?;
     let mut video = s.video.status();
+    video["spout_recording"] = s.spout_status();
     video["preview_transport"] = app
         .try_state::<preview::Cache>()
         .map(|cache| cache.metrics())
         .unwrap_or(Value::Null);
+    let mut engine = s
+        .engine
+        .as_ref()
+        .map(Engine::status)
+        .unwrap_or(json!({"active":false,"state":"stopped","message":"入力は無効です"}));
+    engine["input_device"] = s.input_device.clone();
     let monitor = s.monitor.lock().map_err(err)?;
     let o = &s.obs_settings;
     let obs = json!({"enabled":o["enabled"],"host":o["host"],"port":o["port"],"password_set":o["password"]!="","status":s.obs_link.as_ref().map(ObsLink::status).unwrap_or(json!({"state":"off"})),"obs_recording":s.obs.obs_active,"joined":s.obs.joined});
     Ok(
-        json!({"video":video,"obs_link":obs,"config":s.config,"fixture":s.fixture.is_object(),"engine":s.engine.as_ref().map(Engine::status).unwrap_or(json!({"active":false,"state":"stopped","message":"入力は無効です"})),"monitor":monitor.as_ref().map(Monitor::status).unwrap_or(json!({"ready":false})),"monitor_enabled":monitor.is_some(),"render":s.render.as_ref().map(|r|r.state.lock().unwrap().clone()).unwrap_or(json!({"active":false})),"runtime":"Rust / Tauri"}),
+        json!({"video":video,"obs_link":obs,"config":s.config,"fixture":s.fixture.is_object(),"engine":engine,"monitor":monitor.as_ref().map(Monitor::status).unwrap_or(json!({"ready":false})),"monitor_enabled":monitor.is_some(),"render":s.render.as_ref().map(|r|r.state.lock().unwrap().clone()).unwrap_or(json!({"active":false})),"runtime":"Rust / Tauri"}),
     )
 }
 
@@ -148,7 +256,12 @@ fn audio_levels(state: State<Shared>) -> CommandResult<Value> {
 #[tauri::command]
 async fn audio_devices() -> CommandResult<Value> {
     tauri::async_runtime::spawn_blocking(||{
-    #[cfg(windows)] { vsm_live::wasapi::devices().map_err(err) }
+    #[cfg(windows)] {
+        let mut devices = vsm_live::wasapi::devices().map_err(err)?;
+        devices["vrchat_microphone"] = vsm_live::wasapi::vrchat_microphone()
+            .unwrap_or_else(|error| json!({"error":format!("{error:#}")}));
+        Ok(devices)
+    }
     #[cfg(not(windows))] { Ok(json!({"inputs":[],"outputs":[],"message":"このOSのライブ入力・出力は未対応です。保存済み録音を再処理できます。"})) }
 }).await.map_err(err)?
 }
@@ -258,13 +371,29 @@ fn input_enable(enabled: bool, state: State<Shared>) -> CommandResult<Value> {
     let mut s = state.lock().map_err(err)?;
     if enabled {
         ensure_configurable(&s).map_err(err)?;
+        // An ended engine's monitor holds its old mute signal.
+        s.monitor.lock().map_err(err)?.take();
         s.engine.take();
         let mut cfg = s.config.clone();
+        let mut input_device = json!({"endpoint_id":cfg["endpoint_id"],"method":"manual"});
         if let Some(f) = s.fixture.as_object() {
             cfg.as_object_mut().unwrap().extend(f.clone());
+        } else if cfg["input_mode"] == "vrchat" {
+            #[cfg(windows)]
+            {
+                input_device = vsm_live::wasapi::vrchat_microphone().map_err(|error| {
+                    format!("VRChatのマイクを確認できません。手動で選んでください：{error:#}")
+                })?;
+                cfg["endpoint_id"] = input_device["endpoint_id"].clone();
+            }
+            #[cfg(not(windows))]
+            {
+                return Err("このOSではVRChatのマイク自動選択は未対応です".into());
+            }
         } else if cfg["endpoint_id"] == "" {
             return Err("マイクを選んでください".into());
         }
+        cfg["input_device"] = input_device.clone();
         let output = s.monitor.clone();
         let video_output = s.video.audio_output();
         s.engine = Some(
@@ -280,6 +409,7 @@ fn input_enable(enabled: bool, state: State<Shared>) -> CommandResult<Value> {
             )
             .map_err(err)?,
         );
+        s.input_device = input_device;
         let rows = s.obs.on_engine_started();
         if let Some(engine) = &s.engine {
             for row in rows {
@@ -287,6 +417,8 @@ fn input_enable(enabled: bool, state: State<Shared>) -> CommandResult<Value> {
             }
         }
     } else {
+        s.spout
+            .sample(vsm_live::clock::now_ns(), false, None, false, false);
         let _ = s.stop_video(vsm_live::clock::now_ns());
         s.engine.take();
         s.obs.on_engine_stopped();
@@ -301,7 +433,10 @@ async fn record_control(recording: bool, app: tauri::AppHandle) -> CommandResult
         let state = app.state::<Shared>();
         let mut s = state.lock().map_err(err)?;
         let at = vsm_live::clock::now_ns();
-        if !recording && s.video.recording() { return s.stop_video(at).map_err(err); }
+        if !recording {
+            s.spout.manual_stop();
+            if s.video.recording() { return s.stop_video(at).map_err(err); }
+        }
         if s.obs_connected() { return Err("OBS連携中は、OBSの録画開始・停止に合わせて保存します".into()); }
         if recording && s.video.enabled() && s.obs_settings["enabled"] == true {
             return Err("単体で動画を録るときは、OBS連携をOFFにしてください".into());
@@ -309,14 +444,7 @@ async fn record_control(recording: bool, app: tauri::AppHandle) -> CommandResult
         if !s.running() { return Err("先に入力を有効にしてください".into()); }
         if recording && s.video.enabled() {
             if s.engine.as_ref().unwrap().status()["recording"] == true { return Ok(()); }
-            let root = PathBuf::from(s.config["output_root"].as_str().unwrap());
-            let started = s.video.begin(&root).map_err(err)?;
-            let name = s.video.recording_name();
-            if let Err(e) = s.engine.as_ref().unwrap().command(json!({"event":"recording_started","source":"studio","qpc_ns":started,"recording_name":name,"video_path":"video.mp4"})) {
-                let _ = s.video.finish(vsm_live::clock::now_ns());
-                return Err(err(e));
-            }
-            return Ok(());
+            return s.begin_video("studio").map_err(err);
         }
         s.engine.as_ref().unwrap().command(json!({"event":if recording{"recording_started"}else{"recording_stopped"},"source":"studio","qpc_ns":at})).map_err(err)
     }).await.map_err(err)?
@@ -346,11 +474,22 @@ async fn video_configure(value: Value, app: tauri::AppHandle) -> CommandResult<V
             .as_ref()
             .is_some_and(|e| e.status()["gain_locked"] == true)
             || s.video.recording()
+            || s.video.finalizing()
         {
             return Err("収録中・保存中は映像設定を変更できません".into());
         }
+        if value["follow_spout_recording"] == true && s.obs_settings["enabled"] == true {
+            return Err("Spout出力に合わせて録画するときは、OBS連携をOFFにしてください".into());
+        }
+        let changed = s.video.follows_spout() != (value["follow_spout_recording"] == true);
         s.video.configure(&value).map_err(err)?;
-        Ok(s.video.status())
+        if changed {
+            s.spout
+                .sample(vsm_live::clock::now_ns(), false, None, false, false);
+        }
+        let mut out = s.video.status();
+        out["spout_recording"] = s.spout_status();
+        Ok(out)
     })
     .await
     .map_err(err)?
@@ -363,6 +502,18 @@ fn video_preview(state: State<Shared>) -> CommandResult<Value> {
         .as_ref()
         .and_then(video::thumbnail)
         .unwrap_or(Value::Null))
+}
+
+#[tauri::command]
+fn recording_game_audio(
+    path: String,
+    app: tauri::AppHandle,
+    state: State<Shared>,
+) -> CommandResult<String> {
+    let root = state.lock().map_err(err)?.authorize(&path).map_err(err)?;
+    let audio = session::game_audio_path(&root).map_err(err)?;
+    app.asset_protocol_scope().allow_file(&audio).map_err(err)?;
+    Ok(plain(&audio))
 }
 
 #[tauri::command]
@@ -418,8 +569,8 @@ fn obs_link_configure(
     state: State<Shared>,
 ) -> CommandResult<()> {
     let mut s = state.lock().map_err(err)?;
-    if s.video.recording() {
-        return Err("録画を停止してからOBS連携を変更してください".into());
+    if s.video.recording() || s.video.finalizing() {
+        return Err("録画・保存が完了してからOBS連携を変更してください".into());
     }
     // An empty password field keeps the stored password.
     if value["password"].as_str().is_none_or(str::is_empty) {
@@ -439,7 +590,10 @@ fn monitor_enable(enabled: bool, endpoint: String, state: State<Shared>) -> Comm
         return Err("先に入力を有効にしてください".into());
     }
     let monitor = if enabled {
-        Some(Monitor::new(endpoint.clone()).map_err(err)?)
+        Some(
+            Monitor::new_with_mute(endpoint.clone(), s.engine.as_ref().unwrap().mute_signal())
+                .map_err(err)?,
+        )
     } else {
         None
     };
@@ -485,6 +639,9 @@ fn cancel_reprocess(state: State<Shared>) -> CommandResult<()> {
 #[tauri::command]
 fn rename_recording(path: String, name: String, state: State<Shared>) -> CommandResult<Value> {
     let mut s = state.lock().map_err(err)?;
+    if s.video.finalizing() {
+        return Err("動画の保存が完了してから名前を変更してください".into());
+    }
     if s.rendering() {
         return Err("再処理が完了してから名前を変更してください".into());
     }
@@ -594,6 +751,7 @@ fn run() -> Result<()> {
                 settings_path,
                 fixture: fixture.clone(),
                 engine: None,
+                input_device: Value::Null,
                 monitor: Arc::new(Mutex::new(None)),
                 render: None,
                 sessions: HashSet::new(),
@@ -603,9 +761,28 @@ fn run() -> Result<()> {
                 obs_link: None,
                 obs: ObsRecording::default(),
                 video,
+                spout: spout_recording::SpoutRecording::new(),
+                closing: Arc::new(AtomicBool::new(false)),
             }));
             let state = app.state::<Shared>();
             restart_obs_link(app.handle(), &mut state.lock().unwrap());
+            let cancel = state.lock().unwrap().closing.clone();
+            let handle = app.handle().clone();
+            thread::Builder::new()
+                .name("vsm-spout-recording".into())
+                .spawn(move || {
+                    while !cancel.load(Ordering::Relaxed) {
+                        let Some(state) = handle.try_state::<Shared>() else {
+                            break;
+                        };
+                        if let Ok(mut studio) = state.lock() {
+                            let present = studio.video.sender_present();
+                            let ready = studio.video.ready();
+                            studio.reconcile_spout(vsm_live::clock::now_ns(), present, ready);
+                        }
+                        thread::sleep(Duration::from_millis(100));
+                    }
+                })?;
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -622,6 +799,7 @@ fn run() -> Result<()> {
             video_configure,
             video_preview,
             recording_video,
+            recording_game_audio,
             monitor_enable,
             obs_link_configure,
             reprocess_recording,
