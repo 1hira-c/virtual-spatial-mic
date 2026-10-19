@@ -1,0 +1,20 @@
+{
+  "revision": "0924064316de3effbcd1acf1e309182a2deb1c05",
+  "interface": "IVROverlay_028",
+  "header_sha256": "3d32d8eb5bcbe2e250610123aee8142c68f0e7d4da823f87513b6a2a333078d7",
+  "fn_table": {
+    "CreateDashboardOverlay": 67,
+    "DestroyOverlay": 3,
+    "SetOverlayWidthInMeters": 22,
+    "SetOverlayInputMethod": 50,
+    "SetOverlayMouseScale": 52,
+    "PollNextOverlayEvent": 48,
+    "IsOverlayVisible": 45,
+    "SetOverlayTexture": 60,
+    "SetOverlayRaw": 62
+  },
+  "system_interface": "IVRSystem_026",
+  "system_fn_table": {
+    "GetDXGIOutputInfo": 8
+  }
+}
