@@ -99,6 +99,12 @@ impl AutoPreview {
             state.status = json!({"active":false,"state":"recording","sender_name":"","error":""});
         }
     }
+    /// Resume discovery only after the recording receiver has been released.
+    /// The saving worker owns this callback, not the desktop Studio mutex.
+    pub fn resume_after_recording(&self) -> impl FnOnce() + Send + 'static + use<> {
+        let suspended = self.suspended.clone();
+        move || suspended.store(false, Ordering::Relaxed)
+    }
     pub fn status(&self) -> Value {
         self.state.lock().unwrap().status.clone()
     }

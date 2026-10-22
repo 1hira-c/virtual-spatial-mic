@@ -74,6 +74,7 @@ fn studio(root: &Path) -> Result<Studio> {
         fixture: json!({"fixture":true}),
         engine: Some(engine),
         input_device: Value::Null,
+        input_stopping: false,
         monitor: Arc::new(Mutex::new(None)),
         render: None,
         sessions: HashSet::new(),

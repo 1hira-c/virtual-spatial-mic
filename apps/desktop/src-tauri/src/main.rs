@@ -48,6 +48,7 @@ struct Studio {
     fixture: Value,
     engine: Option<Engine>,
     input_device: Value,
+    input_stopping: bool,
     monitor: Arc<Mutex<Option<Monitor>>>,
     render: Option<Render>,
     sessions: HashSet<PathBuf>,
@@ -84,6 +85,10 @@ impl Studio {
             .is_some_and(|l| l.status()["state"] == "connected")
     }
     fn begin_video(&mut self, source: &str) -> Result<()> {
+        ensure!(
+            !self.input_stopping,
+            "入力の停止が完了するまでお待ちください"
+        );
         ensure!(self.running(), "先に入力を有効にしてください");
         ensure!(
             self.obs_settings["enabled"] != true,
@@ -122,7 +127,8 @@ impl Studio {
         if self.closing.load(Ordering::Relaxed) {
             return;
         }
-        let allowed = self.video.follows_spout()
+        let allowed = !self.input_stopping
+            && self.video.follows_spout()
             && self.video.enabled()
             && self.running()
             && self.obs_settings["enabled"] != true;
@@ -223,7 +229,9 @@ fn plain(path: &Path) -> String {
 }
 
 #[tauri::command]
-fn studio_status(state: State<Shared>, app: tauri::AppHandle) -> CommandResult<Value> {
+async fn studio_status(app: tauri::AppHandle) -> CommandResult<Value> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<Shared>();
     let s = state.lock().map_err(err)?;
     let mut video = s.video.status();
     video["spout_recording"] = s.spout_status();
@@ -243,14 +251,20 @@ fn studio_status(state: State<Shared>, app: tauri::AppHandle) -> CommandResult<V
     Ok(
         json!({"video":video,"obs_link":obs,"config":s.config,"fixture":s.fixture.is_object(),"engine":engine,"monitor":monitor.as_ref().map(Monitor::status).unwrap_or(json!({"ready":false})),"monitor_enabled":monitor.is_some(),"render":s.render.as_ref().map(|r|r.state.lock().unwrap().clone()).unwrap_or(json!({"active":false})),"runtime":"Rust / Tauri"}),
     )
+
+    }).await.map_err(err)?
 }
 
 #[tauri::command]
-fn audio_levels(state: State<Shared>) -> CommandResult<Value> {
+async fn audio_levels(app: tauri::AppHandle) -> CommandResult<Value> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<Shared>();
     let s = state.lock().map_err(err)?;
     Ok(
         json!({"active":s.running(),"peaks":s.engine.as_ref().map(Engine::audio_levels).unwrap_or([0.;3])}),
     )
+
+    }).await.map_err(err)?
 }
 
 #[tauri::command]
@@ -269,6 +283,9 @@ async fn audio_devices() -> CommandResult<Value> {
 #[tauri::command]
 fn configure_gain(gain_db: f64, state: State<Shared>) -> CommandResult<f64> {
     let mut s = state.lock().map_err(err)?;
+    if s.input_stopping {
+        return Err("入力の停止が完了するまでお待ちください".into());
+    }
     let mut config = s.config.clone();
     config["gain_db"] = json!(gain_db);
     let config = session::settings(&config).map_err(err)?;
@@ -294,6 +311,7 @@ fn configure(value: Value, state: State<Shared>) -> CommandResult<Value> {
     Ok(value)
 }
 fn ensure_configurable(s: &Studio) -> Result<()> {
+    ensure!(!s.input_stopping, "入力の停止が完了するまでお待ちください");
     ensure!(
         !s.running(),
         "入力を無効にしてから録音設定を変更してください"
@@ -367,9 +385,14 @@ fn recordings(state: State<Shared>) -> CommandResult<Value> {
 }
 
 #[tauri::command]
-fn input_enable(enabled: bool, state: State<Shared>) -> CommandResult<Value> {
-    let mut s = state.lock().map_err(err)?;
-    if enabled {
+async fn input_enable(enabled: bool, app: tauri::AppHandle) -> CommandResult<Value> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<Shared>();
+        if !enabled {
+            return disable_input(&state);
+        }
+        let mut s = state.lock().map_err(err)?;
+
         ensure_configurable(&s).map_err(err)?;
         // An ended engine's monitor holds its old mute signal.
         s.monitor.lock().map_err(err)?.take();
@@ -416,15 +439,37 @@ fn input_enable(enabled: bool, state: State<Shared>) -> CommandResult<Value> {
                 engine.command(row).map_err(err)?;
             }
         }
-    } else {
+
+        Ok(json!({"enabled":true}))
+    })
+    .await
+    .map_err(err)?
+}
+
+// Keep the engine delivering the delayed microphone tail while saving, without
+// holding Studio or blocking the main event loop. A second start/configure
+// cannot race with the old capture device's release.
+fn disable_input(state: &Shared) -> CommandResult<Value> {
+    let (wait_saved, engine, monitor) = {
+        let mut s = state.lock().map_err(err)?;
+        if s.input_stopping {
+            return Err("入力の停止が完了するまでお待ちください".into());
+        }
         s.spout
             .sample(vsm_live::clock::now_ns(), false, None, false, false);
-        let _ = s.stop_video(vsm_live::clock::now_ns());
-        s.engine.take();
+        s.stop_video(vsm_live::clock::now_ns()).map_err(err)?;
+        s.input_stopping = true;
+        let wait_saved = s.video.save_waiter();
+        let engine = s.engine.take();
+        let monitor = s.monitor.lock().map_err(err)?.take();
         s.obs.on_engine_stopped();
-        s.monitor.lock().map_err(err)?.take();
-    }
-    Ok(json!({"enabled":enabled}))
+        (wait_saved, engine, monitor)
+    };
+    wait_saved();
+    drop(engine);
+    drop(monitor);
+    state.lock().map_err(err)?.input_stopping = false;
+    Ok(json!({"enabled":false}))
 }
 
 #[tauri::command]
@@ -496,12 +541,17 @@ async fn video_configure(value: Value, app: tauri::AppHandle) -> CommandResult<V
 }
 
 #[tauri::command]
-fn video_preview(state: State<Shared>) -> CommandResult<Value> {
-    let frame = state.lock().map_err(err)?.video.preview_frame();
-    Ok(frame
-        .as_ref()
-        .and_then(video::thumbnail)
-        .unwrap_or(Value::Null))
+async fn video_preview(app: tauri::AppHandle) -> CommandResult<Value> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<Shared>();
+        let frame = state.lock().map_err(err)?.video.preview_frame();
+        Ok(frame
+            .as_ref()
+            .and_then(video::thumbnail)
+            .unwrap_or(Value::Null))
+    })
+    .await
+    .map_err(err)?
 }
 
 #[tauri::command]
@@ -586,6 +636,9 @@ fn obs_link_configure(
 #[tauri::command]
 fn monitor_enable(enabled: bool, endpoint: String, state: State<Shared>) -> CommandResult<()> {
     let mut s = state.lock().map_err(err)?;
+    if s.input_stopping {
+        return Err("入力の停止が完了するまでお待ちください".into());
+    }
     if enabled && !s.running() {
         return Err("先に入力を有効にしてください".into());
     }
@@ -752,6 +805,7 @@ fn run() -> Result<()> {
                 fixture: fixture.clone(),
                 engine: None,
                 input_device: Value::Null,
+                input_stopping: false,
                 monitor: Arc::new(Mutex::new(None)),
                 render: None,
                 sessions: HashSet::new(),

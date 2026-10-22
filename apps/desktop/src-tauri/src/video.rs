@@ -116,6 +116,18 @@ impl VideoRecording {
             let _ = worker.join();
         }
     }
+    /// Keep input alive for the microphone tail without retaining the Studio
+    /// mutex. The callback owns only the save status, never this recorder.
+    pub fn save_waiter(&self) -> impl FnOnce() + Send + use<> {
+        let last = self.last.clone();
+        move || loop {
+            let pending = last.lock().unwrap()["state"] == "finalizing";
+            if !pending {
+                break;
+            }
+            thread::sleep(std::time::Duration::from_millis(10));
+        }
+    }
     pub fn enabled(&self) -> bool {
         self.config["enabled"] == true
     }
@@ -349,30 +361,48 @@ impl VideoRecording {
         if let Some(game) = &self.game_recorder {
             game.request_stop_at(cutoff);
         }
-        // Seal capture while the microphone engine still supplies its delayed tail.
-        // Only the lossless file packaging below runs after this call returns.
-        let stopped = recorder.stop_at(cutoff);
-        *self.tap.lock().unwrap() = None;
+        // Keep the microphone tap alive until its delayed tail is drained. Native
+        // encoder finalization and capture shutdown can block, so none of those
+        // waits may run while the caller holds the desktop Studio mutex.
+        let tap = self.tap.clone();
         #[cfg(windows)]
-        let game_capture = self.game_capture.take().map(|capture| capture.status());
-        #[cfg(not(windows))]
-        let game_capture: Option<Value> = None;
-        let game_stopped = self
-            .game_recorder
-            .take()
-            .map(|mut game| game.stop_at(cutoff));
+        let game_capture = self.game_capture.take();
+        let game_recorder = self.game_recorder.take();
+        let resume_preview = self.preview.resume_after_recording();
         let last = self.last.clone();
         let reason = reason.to_owned();
-        self.finalizer = Some(thread::Builder::new().name("vsm-video-save".into()).spawn(move || {
+        let staging = active.staging.clone();
+        self.finalizer = match thread::Builder::new().name("vsm-video-save".into()).spawn(move || {
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> Result<Value> {
+                let stopped = recorder.stop_at(cutoff);
+                *tap.lock().unwrap() = None;
+                #[cfg(windows)]
+                let game_capture = game_capture.map(|capture| capture.status());
+                #[cfg(not(windows))]
+                let game_capture: Option<Value> = None;
+                let game_stopped = game_recorder.map(|mut game| game.stop_at(cutoff));
                 save_recording(&active, stopped, game_stopped, game_capture, &reason)
             })).unwrap_or_else(|_| Err(anyhow::anyhow!("動画の保存処理が異常終了しました")));
+            // Also disconnect and resume preview on a failed/panicking save.
+            *tap.lock().unwrap() = None;
+            resume_preview();
             *last.lock().unwrap() = match result {
                 Ok(report) => report,
                 Err(error) => json!({"active":false,"state":"failed","error":format!("{error:#}"),"path":active.staging}),
             };
-        })?);
-        self.open_preview();
+        }) {
+            Ok(worker) => Some(worker),
+            Err(error) => {
+                *self.tap.lock().unwrap() = None;
+                self.open_preview();
+                let error = anyhow::Error::new(error)
+                    .context("動画の保存スレッドを開始できませんでした");
+                *self.last.lock().unwrap() = json!({
+                    "active":false,"state":"failed","error":format!("{error:#}"),"path":staging
+                });
+                return Err(error);
+            }
+        };
         Ok(())
     }
     pub fn status(&self) -> Value {
@@ -614,6 +644,113 @@ pub fn bitmap(frame: &VideoFrame) -> Option<Bitmap> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn save_waiter_releases_the_status_lock_and_finishes_on_success_or_failure() -> Result<()> {
+        use std::{
+            sync::mpsc,
+            time::{Duration, SystemTime, UNIX_EPOCH},
+        };
+
+        for completed in ["saved", "failed"] {
+            let path = std::env::temp_dir().join(format!(
+                "vsm-waiter-{}-{}.json",
+                std::process::id(),
+                SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos()
+            ));
+            let video = VideoRecording::load(path)?;
+            *video.last.lock().unwrap() = json!({"state":"finalizing"});
+            let wait = video.save_waiter();
+            let (done, receive) = mpsc::channel();
+            let worker = thread::spawn(move || {
+                wait();
+                done.send(()).unwrap();
+            });
+            assert!(matches!(
+                receive.recv_timeout(Duration::from_millis(50)),
+                Err(mpsc::RecvTimeoutError::Timeout)
+            ));
+            // Publishing completion must be possible while the waiter sleeps.
+            *video.last.lock().unwrap() = json!({"state":completed});
+            receive.recv_timeout(Duration::from_secs(2))?;
+            worker.join().unwrap();
+            // An already complete save returns without starting another wait.
+            video.save_waiter()();
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn disabling_input_waits_for_saving_without_holding_studio() -> Result<()> {
+        use crate::{Studio, disable_input, ensure_configurable};
+        use std::{
+            sync::mpsc,
+            time::{Duration, SystemTime, UNIX_EPOCH},
+        };
+        use vsm_live::obs_link::ObsRecording;
+        for completed in ["saved", "failed"] {
+            let settings = std::env::temp_dir().join(format!(
+                "vsm-input-stop-{}-{}.json",
+                std::process::id(),
+                SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos()
+            ));
+            let video = VideoRecording::load(settings.clone())?;
+            let result = video.last.clone();
+            *result.lock().unwrap() = json!({"state":"finalizing"});
+            let state = Arc::new(Mutex::new(Studio {
+                config: vsm_core::session::defaults(),
+                settings_path: settings.clone(),
+                fixture: Value::Null,
+                engine: None,
+                input_device: Value::Null,
+                input_stopping: false,
+                monitor: Arc::new(Mutex::new(None)),
+                render: None,
+                sessions: Default::default(),
+                output_roots: Default::default(),
+                obs_settings: json!({"enabled":false}),
+                obs_settings_path: settings.with_file_name("unused-obs.json"),
+                obs_link: None,
+                obs: ObsRecording::default(),
+                video,
+                spout: Default::default(),
+                closing: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            }));
+            let pending = state.clone();
+            let (done, receive) = mpsc::channel();
+            let worker = thread::spawn(move || done.send(disable_input(&pending)).unwrap());
+            let deadline = std::time::Instant::now() + Duration::from_secs(2);
+            loop {
+                if state.try_lock().is_ok_and(|s| s.input_stopping) {
+                    break;
+                }
+                ensure!(
+                    std::time::Instant::now() < deadline,
+                    "input stop kept Studio locked"
+                );
+                thread::sleep(Duration::from_millis(2));
+            }
+            {
+                let studio = state
+                    .try_lock()
+                    .expect("save wait must leave Studio available");
+                assert!(ensure_configurable(&studio).is_err());
+            }
+            assert!(
+                disable_input(&state).is_err(),
+                "a second input stop must not race"
+            );
+            assert!(matches!(receive.try_recv(), Err(mpsc::TryRecvError::Empty)));
+            *result.lock().unwrap() = json!({"state":completed});
+            assert_eq!(
+                receive.recv_timeout(Duration::from_secs(2))?.unwrap()["enabled"],
+                false
+            );
+            worker.join().unwrap();
+            assert!(!state.lock().unwrap().input_stopping);
+        }
+        Ok(())
+    }
+
     #[cfg(windows)]
     mod saving {
         use super::*;
@@ -680,6 +817,102 @@ mod tests {
                 sender_name: "VRCSender1".into(),
             };
             Ok((root, active, video_report, game_report))
+        }
+
+        #[test]
+        fn stopping_returns_while_the_native_encoder_drains_its_delayed_tail() -> Result<()> {
+            use std::time::{Duration, Instant};
+
+            let root = TestRoot(std::env::temp_dir().join(format!(
+                "vsm-video-stop-{}-{}",
+                std::process::id(),
+                SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos()
+            )));
+            fs::create_dir(&root.0)?;
+            let mut video = VideoRecording::load(root.0.join("settings.json"))?;
+            let staging = root.0.join("primary.mp4");
+            let recorder = Recorder::start(
+                &staging,
+                VideoConfig {
+                    source: VideoSource::Synthetic {
+                        width: 128,
+                        height: 72,
+                    },
+                    fps: 30,
+                    bitrate: 500_000,
+                    start_qpc_ns: 0,
+                    audio_offset_ns: -2_000_000_000,
+                },
+            )?;
+            let start = recorder.status().origin_qpc_ns;
+            let cutoff = start + 100_000_000;
+            let directory = root.0.join("take");
+            fs::create_dir(&directory)?;
+            wave::save_json(
+                &directory.join("session.json"),
+                &json!({
+                    "kind":"native_obs_ring_take", "status":"stopped", "config":{},
+                    "recording_start_qpc_ns":start, "recording_stop_qpc_ns":cutoff,
+                }),
+            )?;
+            *video.tap.lock().unwrap() = Some(recorder.audio_sink());
+            video.active = Some(Active {
+                start,
+                staging,
+                game_staging: None,
+                directory: directory.clone(),
+                sender_name: SYNTHETIC_SOURCE.into(),
+            });
+            video.recorder = Some(recorder);
+            let output = video.audio_output();
+
+            let stopped_at = Instant::now();
+            video.finish(cutoff)?;
+            assert!(stopped_at.elapsed() < Duration::from_secs(1));
+            assert!(!video.recording());
+            assert!(video.finalizing());
+            assert_eq!(video.status()["status"]["state"], "finalizing");
+            assert!(video.tap.lock().unwrap().is_some());
+            assert!(video.configure(&json!({})).is_err());
+            assert!(video.begin(&root.0).is_err());
+            // A repeated stop must not change the first cutoff or replace its
+            // finalizer. Audio arriving after the stop still reaches that take.
+            video.finish(start + 1)?;
+            for first in (0..4_800).step_by(480) {
+                output(
+                    &[0.125; 960],
+                    start + 2_000_000_000 + first * 1_000_000_000 / 48_000 + DELIVERY_DELAY_NS,
+                );
+            }
+            let deadline = Instant::now() + Duration::from_secs(15);
+            while video.finalizing() {
+                ensure!(
+                    Instant::now() < deadline,
+                    "native video save did not finish"
+                );
+                // Reading status must remain possible while the worker drains.
+                // It can publish "saved" immediately before its thread exits.
+                let state = video.status()["status"]["state"].clone();
+                assert!(state == "finalizing" || state == "saved");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            video.wait_saved();
+            let saved = video.status();
+            assert_eq!(saved["status"]["state"], "saved", "{saved}");
+            assert_eq!(saved["status"]["report"]["end_qpc_ns"], cutoff);
+            assert_eq!(
+                saved["status"]["report"]["audio_offset_ns"],
+                -2_000_000_000i64
+            );
+            assert!(video.tap.lock().unwrap().is_none());
+            let decoded = vsm_video::decode_check(&directory.join("video.mp4"))?;
+            assert!(decoded.video_frames > 0);
+            assert!(
+                decoded.audio_nonzero_samples > 0,
+                "delayed microphone tail was discarded"
+            );
+            video.configure(&json!({}))?;
+            Ok(())
         }
 
         #[test]

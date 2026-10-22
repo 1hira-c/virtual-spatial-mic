@@ -35,7 +35,8 @@ fn main() -> anyhow::Result<()> {
             thread::sleep(Duration::from_secs(seconds));
         }
         Some(
-            mode @ ("record-synthetic" | "record-auto" | "record-spout-test" | "record-spout-drop"),
+            mode @ ("record-synthetic" | "record-auto" | "record-spout-test" | "record-spout-drop"
+            | "record-vrchat"),
         ) => {
             let path = Path::new(args.get(2).ok_or_else(|| anyhow::anyhow!("Missing path"))?);
             let seconds: f64 = args.get(3).map_or(Ok(5.), |s| s.parse())?;
@@ -48,7 +49,25 @@ fn main() -> anyhow::Result<()> {
             } else {
                 None
             };
-            let source = if let Some(sender) = &sender {
+            // Developer stop/finalization check: real camera, generated test
+            // tones only. This path never opens a microphone or loopback device.
+            let source = if mode == "record-vrchat" {
+                let sender = vsm_video::list_senders()?
+                    .into_iter()
+                    .find(|sender| {
+                        sender.active
+                            && (sender.name.to_ascii_lowercase().starts_with("vrcsender")
+                                || sender.name.to_ascii_lowercase().contains("vrchat"))
+                    })
+                    .ok_or_else(|| anyhow::anyhow!("VRChat Spout sender is not available"))?;
+                println!(
+                    "Using VRChat camera {} ({}x{})",
+                    sender.name, sender.width, sender.height
+                );
+                VideoSource::Spout {
+                    sender_name: sender.name,
+                }
+            } else if let Some(sender) = &sender {
                 VideoSource::Spout {
                     sender_name: sender.name.clone(),
                 }
@@ -58,7 +77,7 @@ fn main() -> anyhow::Result<()> {
                     height: 360,
                 }
             };
-            let requested_origin = if mode == "record-auto" {
+            let requested_origin = if matches!(mode, "record-auto" | "record-vrchat") {
                 0
             } else {
                 vsm_video::now_ns()
@@ -131,9 +150,17 @@ fn main() -> anyhow::Result<()> {
             }
             if mode != "record-spout-drop" {
                 let decoded = vsm_video::decode_check(path)?;
+                // Real camera acquisition is VFR. The Windows MP4 sink uses
+                // a 30 kHz video timebase, so allow one media tick plus 100 ns
+                // conversion rounding; synthetic fixtures retain exact checks.
+                let tolerance = if mode == "record-vrchat" {
+                    (10_000_000i64 + 30_000 - 1) / 30_000 + 2
+                } else {
+                    1
+                };
                 anyhow::ensure!(
-                    (decoded.video_end_100ns - (seconds * 10_000_000.) as i64).abs() <= 1,
-                    "Video sample durations do not end at the exact cutoff: {decoded:?}"
+                    (decoded.video_end_100ns - (seconds * 10_000_000.) as i64).abs() <= tolerance,
+                    "Video sample durations exceed the cutoff rounding tolerance: {decoded:?}"
                 );
                 anyhow::ensure!(
                     report.last_video_acquired_qpc_ns < report.end_qpc_ns,
@@ -149,13 +176,14 @@ fn main() -> anyhow::Result<()> {
                 report.width,
                 report.height
             );
+            println!("recorder_report={report:?}");
             let info = vsm_video::inspect(path)?;
             println!("inspect={info:?}");
             println!("warning={:?}", report.warning);
             drop(sender);
         }
         _ => anyhow::bail!(
-            "Usage: video-check senders | inspect <mp4> | decode-check <mp4> | record-synthetic <mp4> [seconds] | record-auto <mp4> [seconds] | record-spout-test <mp4> [seconds] | record-spout-drop <mp4> [seconds] | spout-sender [seconds]"
+            "Usage: video-check senders | inspect <mp4> | decode-check <mp4> | record-synthetic <mp4> [seconds] | record-auto <mp4> [seconds] | record-spout-test <mp4> [seconds] | record-spout-drop <mp4> [seconds] | record-vrchat <mp4> [seconds] | spout-sender [seconds]"
         ),
     }
     Ok(())

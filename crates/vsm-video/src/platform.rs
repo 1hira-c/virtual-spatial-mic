@@ -12,7 +12,7 @@ use anyhow::{Context, Result, ensure};
 use std::{
     path::{Path, PathBuf},
     sync::{
-        Arc, Mutex,
+        Arc, Mutex, OnceLock,
         atomic::{AtomicBool, Ordering},
         mpsc,
     },
@@ -22,7 +22,10 @@ use std::{
 use windows::{
     Win32::{
         Media::MediaFoundation::*,
-        System::Com::{COINIT_MULTITHREADED, CoInitializeEx, CoUninitialize},
+        System::Com::{
+            CO_MTA_USAGE_COOKIE, COINIT_MULTITHREADED, CoDecrementMTAUsage, CoIncrementMTAUsage,
+            CoInitializeEx, CoUninitialize,
+        },
     },
     core::PCWSTR,
 };
@@ -58,6 +61,151 @@ impl Drop for Media {
             let _ = MFShutdown();
         }
     }
+}
+
+// Preserve the process MTA even if the originating recording thread exits before
+// the finalizer is scheduled. COM permits this usage cookie to cross threads.
+struct MtaUsage(CO_MTA_USAGE_COOKIE);
+impl MtaUsage {
+    fn open() -> Result<Self> {
+        Ok(Self(unsafe { CoIncrementMTAUsage()? }))
+    }
+}
+impl Drop for MtaUsage {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = CoDecrementMTAUsage(self.0);
+        }
+    }
+}
+
+const FINALIZE_TIMEOUT: Duration = Duration::from_secs(30);
+const FINALIZE_TIMEOUT_ERROR: &str = "動画の保存完了を30秒以内に確認できませんでした。音声WAVは保持されています。未完了の動画保存がある間は新しい録画を開始できません。解消しない場合はVSMを再起動してください";
+
+#[derive(Default)]
+struct FinalizeRegistry {
+    state: Mutex<FinalizeState>,
+}
+#[derive(Default)]
+struct FinalizeState {
+    active: usize,
+    stalled: bool,
+}
+impl FinalizeRegistry {
+    fn available(&self) -> bool {
+        !self.state.lock().unwrap().stalled
+    }
+    fn begin(&self) {
+        self.state.lock().unwrap().active += 1;
+    }
+    fn stalled(&self) {
+        let mut state = self.state.lock().unwrap();
+        // Completion can race the caller's timeout. Never leave the process
+        // blocked after every retained native resource has already been released.
+        if state.active != 0 {
+            state.stalled = true;
+        }
+    }
+    fn complete(&self) {
+        let mut state = self.state.lock().unwrap();
+        state.active -= 1;
+        if state.active == 0 {
+            state.stalled = false;
+        }
+    }
+}
+fn finalizers() -> Arc<FinalizeRegistry> {
+    static REGISTRY: OnceLock<Arc<FinalizeRegistry>> = OnceLock::new();
+    REGISTRY.get_or_init(Default::default).clone()
+}
+
+struct FinalizeResources {
+    // Field order is intentional: release the writer before its matching
+    // MFShutdown. The interface only crosses between MTA threads.
+    writer: IMFSinkWriter,
+    _media: Media,
+    _mta: MtaUsage,
+}
+// The sink writer is created/used in MTA. A newly initialized MTA thread is the
+// same COM apartment, and owns every remaining use and release after handoff.
+unsafe impl Send for FinalizeResources {}
+
+fn finalize_on_mta<T, F>(
+    resources: T,
+    operation: F,
+    timeout: Duration,
+    registry: Arc<FinalizeRegistry>,
+) -> Result<()>
+where
+    T: Send + 'static,
+    F: FnOnce(T) -> Result<()> + Send + 'static,
+{
+    let (send, receive) = mpsc::channel();
+    registry.begin();
+    let worker_registry = registry.clone();
+    // Even a failed thread spawn must not drop a native writer on the caller
+    // and reintroduce an unbounded Release/MFShutdown there.
+    let resources = std::mem::ManuallyDrop::new(resources);
+    let spawned = thread::Builder::new()
+        .name("vsm-mf-finalize".into())
+        .spawn(move || {
+            // A failure to initialize COM must not release an MTA interface from
+            // an uninitialized thread. Keep the one failed session quarantined
+            // until process exit rather than invoking an unsafe native teardown.
+            let com = match Com::open() {
+                Ok(com) => com,
+                Err(error) => {
+                    worker_registry.stalled();
+                    let _ = send.send(Err(anyhow::anyhow!(
+                        "動画の保存終了スレッドを初期化できません。音声WAVは保持されています。VSMを再起動してください: {error}"
+                    )));
+                    return;
+                }
+            };
+            let resources = std::mem::ManuallyDrop::into_inner(resources);
+            let result = operation(resources);
+            drop(com);
+            // Only release the recording gate after both the writer and
+            // MFShutdown have returned. Never join a stalled native finalizer.
+            worker_registry.complete();
+            let _ = send.send(result);
+        });
+    if let Err(error) = spawned {
+        // The ManuallyDrop bundle retains its writer, MFStartup reference and
+        // MTA usage cookie until process exit. No unsafe forced teardown.
+        registry.stalled();
+        return Err(error).context("動画の保存終了スレッドを開始できません。音声WAVは保持されています。VSMを再起動してください");
+    }
+    match receive.recv_timeout(timeout) {
+        Ok(result) => result,
+        Err(mpsc::RecvTimeoutError::Timeout) => {
+            registry.stalled();
+            anyhow::bail!(FINALIZE_TIMEOUT_ERROR)
+        }
+        Err(mpsc::RecvTimeoutError::Disconnected) => {
+            registry.stalled();
+            anyhow::bail!(
+                "動画の保存終了処理が異常終了しました。音声WAVは保持されています。VSMを再起動してください"
+            )
+        }
+    }
+}
+
+fn finalize_writer(resources: FinalizeResources) -> Result<()> {
+    finalize_on_mta(
+        resources,
+        |resources| {
+            // The whole synchronous native operation, including writer Release
+            // and MFShutdown, belongs to this isolated MTA. The caller's deadline
+            // never forces teardown or retries Finalize on a pending writer.
+            let result = unsafe { resources.writer.Finalize() }
+                .context("Windows MP4 writer could not finalize the recording");
+            drop(resources);
+            result
+        },
+        FINALIZE_TIMEOUT,
+        finalizers(),
+    )
 }
 
 struct CapturedPixels {
@@ -199,7 +347,9 @@ struct PendingVideo {
 }
 
 struct Encoder {
-    writer: IMFSinkWriter,
+    writer: Option<IMFSinkWriter>,
+    media: Option<Media>,
+    mta: Option<MtaUsage>,
     video: u32,
     audio: u32,
     width: u32,
@@ -214,6 +364,14 @@ struct Encoder {
 }
 impl Encoder {
     fn create(path: &Path, width: u32, height: u32, fps: u32, bitrate: u32) -> Result<Self> {
+        ensure!(
+            finalizers().available(),
+            "未完了の動画保存があるため、新しい録画を開始できません。音声WAVは保持されています。解消しない場合はVSMを再起動してください"
+        );
+        // This startup reference follows the writer into quarantine on timeout,
+        // independently of the calling worker's Media guard.
+        let mta = MtaUsage::open()?;
+        let media = Media::open()?;
         let filename: Vec<u16> = path
             .as_os_str()
             .to_string_lossy()
@@ -224,7 +382,11 @@ impl Encoder {
             let mut attributes = None;
             MFCreateAttributes(&mut attributes, 3)?;
             let attributes = attributes.unwrap();
-            attributes.SetUINT32(&MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, 1)?;
+            // Input samples are CPU-backed NV12. The hardware MFT selected on
+            // supported desktop resolutions accepted samples without encoding
+            // any output and never completed Finalize. Use the verified native
+            // software encoder until a D3D-managed hardware path is implemented.
+            attributes.SetUINT32(&MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, 0)?;
             attributes.SetUINT32(&MF_SINK_WRITER_DISABLE_THROTTLING, 1)?;
             // Windows 8+ MPEG-4 sinks support files above 4GiB automatically;
             // no LARGE_MDAT/co64 opt-in exists. Preserve the default non-fragmented
@@ -273,7 +435,9 @@ impl Encoder {
                 .context("Windows AAC encoder unavailable")?;
             writer.BeginWriting()?;
             Ok(Self {
-                writer,
+                writer: Some(writer),
+                media: Some(media),
+                mta: Some(mta),
                 video,
                 audio,
                 width,
@@ -405,12 +569,18 @@ impl Encoder {
             sample.AddBuffer(&buffer)?;
             sample.SetSampleTime(time)?;
             sample.SetSampleDuration(duration)?;
-            self.writer.WriteSample(stream, &sample)?;
+            self.writer
+                .as_ref()
+                .context("Windows MP4 writer has already been finalized")?
+                .WriteSample(stream, &sample)?;
         }
         Ok(())
     }
     fn finish(&mut self) -> Result<()> {
         if !self.finalized {
+            // Exactly one attempt, including failure and timeout. Drop must not
+            // call Finalize again after a failed native finalization.
+            self.finalized = true;
             // Error recovery still seals any already retained final image. A
             // successful recording calls finish_video with its exact cutoff first.
             if let Some(previous) = self.pending_video.take() {
@@ -422,10 +592,14 @@ impl Encoder {
                 )?;
                 self.last_video_acquired_qpc_ns = previous.acquired_qpc_ns;
             }
-            unsafe {
-                self.writer.Finalize()?;
-            }
-            self.finalized = true;
+            finalize_writer(FinalizeResources {
+                writer: self.writer.take().context("Missing Windows MP4 writer")?,
+                _media: self
+                    .media
+                    .take()
+                    .context("Missing Media Foundation lifetime")?,
+                _mta: self.mta.take().context("Missing COM MTA lifetime")?,
+            })?;
         }
         Ok(())
     }
@@ -645,7 +819,10 @@ fn run(
                 Ok(Some(frame)) => {
                     if let Some(time) = timeline.acquired(frame.acquired_qpc_ns, cutoff) {
                         set_latest(latest, width, height, frame);
-                        if let Some(frame) = latest.lock().unwrap().clone() {
+                        // Never retain the preview pointer lock across a native
+                        // WriteSample call, which may wait for the encoder/GPU.
+                        let frame = { latest.lock().unwrap().clone() };
+                        if let Some(frame) = frame {
                             encoder.video(&frame, time)?;
                         }
                     } else {
@@ -657,7 +834,10 @@ fn run(
                     // A repeat represents a hold at the current time. It does
                     // not pretend the old image was acquired again by Spout.
                     if let Some(time) = timeline.acquired(now_ns(), cutoff) {
-                        if let Some(frame) = latest.lock().unwrap().clone() {
+                        // Never retain the preview pointer lock across a native
+                        // WriteSample call, which may wait for the encoder/GPU.
+                        let frame = { latest.lock().unwrap().clone() };
+                        if let Some(frame) = frame {
                             encoder.video(&frame, time)?;
                         }
                     } else {
@@ -753,6 +933,155 @@ fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::AtomicU32;
+
+    #[test]
+    fn timed_out_finalization_retains_resources_and_blocks_until_cleanup() -> Result<()> {
+        struct Retained {
+            released: Arc<AtomicBool>,
+        }
+        impl Drop for Retained {
+            fn drop(&mut self) {
+                self.released.store(true, Ordering::Release);
+            }
+        }
+        let registry = Arc::new(FinalizeRegistry::default());
+        let released = Arc::new(AtomicBool::new(false));
+        let (resume, paused) = mpsc::channel();
+        let started = Instant::now();
+        let result = finalize_on_mta(
+            Retained {
+                released: released.clone(),
+            },
+            move |resource| {
+                paused.recv().context("missing test resume")?;
+                drop(resource);
+                Ok(())
+            },
+            Duration::from_millis(20),
+            registry.clone(),
+        );
+        assert!(result.unwrap_err().to_string().contains("30秒"));
+        assert!(started.elapsed() < Duration::from_secs(2));
+        assert!(!released.load(Ordering::Acquire));
+        assert!(!registry.available());
+        resume.send(())?;
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !released.load(Ordering::Acquire) || !registry.available() {
+            ensure!(
+                Instant::now() < deadline,
+                "late finalization did not release resources"
+            );
+            thread::sleep(Duration::from_millis(1));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn failed_finalization_is_reported_once_without_retaining_the_gate() -> Result<()> {
+        let registry = Arc::new(FinalizeRegistry::default());
+        let calls = Arc::new(AtomicU32::new(0));
+        let worker_calls = calls.clone();
+        let error = finalize_on_mta(
+            (),
+            move |()| {
+                worker_calls.fetch_add(1, Ordering::Relaxed);
+                anyhow::bail!("simulated native finalization failure")
+            },
+            Duration::from_secs(2),
+            registry.clone(),
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("simulated"));
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+        assert!(registry.available());
+        Ok(())
+    }
+
+    #[test]
+    fn native_aac_finalizes_repeatedly() -> Result<()> {
+        use std::time::{SystemTime, UNIX_EPOCH};
+        let _com = Com::open()?;
+        let root = std::env::temp_dir().join(format!(
+            "vsm-async-finalize-{}-{}",
+            std::process::id(),
+            SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos()
+        ));
+        std::fs::create_dir(&root)?;
+        let result = (|| -> Result<()> {
+            for index in 0..3 {
+                let path = root.join(format!("audio-{index}.m4a"));
+                let mut encoder = Encoder::create(&path, 0, 0, 30, 0)?;
+                encoder.audio_bytes(&[0; 4 * 4_800])?;
+                encoder.finish()?;
+                assert!(encoder.finalized && encoder.writer.is_none());
+                // A second request and Drop must not issue another native Finalize.
+                encoder.finish()?;
+                drop(encoder);
+                let bytes = std::fs::read(&path)?;
+                ensure!(
+                    bytes.windows(4).any(|word| word == b"moov"),
+                    "AAC file lacks moov"
+                );
+                std::fs::remove_file(path)?;
+            }
+            Ok(())
+        })();
+        let _ = std::fs::remove_dir_all(&root);
+        result
+    }
+
+    #[test]
+    fn native_h264_aac_stops_and_decodes_repeatedly() -> Result<()> {
+        use std::time::{SystemTime, UNIX_EPOCH};
+        let root = std::env::temp_dir().join(format!(
+            "vsm-native-video-finalize-{}-{}",
+            std::process::id(),
+            SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos()
+        ));
+        std::fs::create_dir(&root)?;
+        let result = (|| -> Result<()> {
+            for index in 0..2 {
+                let path = root.join(format!("video-{index}.mp4"));
+                let mut recorder = Recorder::start(
+                    &path,
+                    VideoConfig {
+                        source: VideoSource::Synthetic {
+                            width: 1280,
+                            height: 720,
+                        },
+                        fps: 30,
+                        bitrate: 8_000_000,
+                        start_qpc_ns: 0,
+                        audio_offset_ns: 0,
+                    },
+                )?;
+                let origin = recorder.status().origin_qpc_ns;
+                for frame in (0..12_000).step_by(480) {
+                    let at = origin + frame * 1_000_000_000 / 48_000;
+                    while now_ns() < at + 10_000_000 {
+                        thread::sleep(Duration::from_millis(1));
+                    }
+                    recorder.audio_sink().push(&[0.125; 960], at)?;
+                }
+                let report = recorder.stop_at(now_ns())?;
+                ensure!(
+                    report.video_frames > 0 && report.audio_frames > 0,
+                    "empty recording"
+                );
+                let decoded = decode_check(&path)?;
+                ensure!(
+                    decoded.video_frames > 0 && decoded.audio_nonzero_samples > 0,
+                    "undecodable recording"
+                );
+                std::fs::remove_file(path)?;
+            }
+            Ok(())
+        })();
+        let _ = std::fs::remove_dir_all(&root);
+        result
+    }
+
     #[test]
     fn clock_rounding_preserves_256_frame_blocks() {
         for frame in (0..48_000 * 10).step_by(256) {
