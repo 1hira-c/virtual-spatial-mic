@@ -1,6 +1,8 @@
+#[path = "hardware.rs"]
+mod hardware;
 use crate::{
-    AudioSink, Latest, Preview, Recorder, VideoConfig, VideoFrame, VideoReport, VideoSource,
-    VideoStatus,
+    AudioSink, Latest, Preview, Recorder, VideoConfig, VideoEncoderInfo, VideoFrame, VideoReport,
+    VideoSource, VideoStatus,
     flow::{
         AudioClock, AudioQueue, VideoPacer, VideoTimeline, audio_drain_deadline_ns,
         audio_output_bounds, audio_relative_time_ns, ns_to_frames, video_duration_100ns,
@@ -9,6 +11,7 @@ use crate::{
     spout::Receiver,
 };
 use anyhow::{Context, Result, ensure};
+use hardware::Hardware;
 use std::{
     path::{Path, PathBuf},
     sync::{
@@ -79,6 +82,8 @@ impl Drop for MtaUsage {
     }
 }
 
+static ENCODER_SETUP: Mutex<()> = Mutex::new(());
+
 const FINALIZE_TIMEOUT: Duration = Duration::from_secs(30);
 const FINALIZE_TIMEOUT_ERROR: &str = "動画の保存完了を30秒以内に確認できませんでした。音声WAVは保持されています。未完了の動画保存がある間は新しい録画を開始できません。解消しない場合はVSMを再起動してください";
 
@@ -123,6 +128,7 @@ struct FinalizeResources {
     // Field order is intentional: release the writer before its matching
     // MFShutdown. The interface only crosses between MTA threads.
     writer: IMFSinkWriter,
+    _hardware: Option<Hardware>,
     _media: Media,
     _mta: MtaUsage,
 }
@@ -191,6 +197,24 @@ where
     }
 }
 
+// A partially configured writer can block in Release too. Every setup error
+// hands it to the same isolated MTA instead of dropping it on the caller.
+struct WriterSetup(Option<FinalizeResources>);
+impl Drop for WriterSetup {
+    fn drop(&mut self) {
+        if let Some(resources) = self.0.take() {
+            let _ = finalize_on_mta(
+                resources,
+                |resources| {
+                    drop(resources);
+                    Ok(())
+                },
+                FINALIZE_TIMEOUT,
+                finalizers(),
+            );
+        }
+    }
+}
 fn finalize_writer(resources: FinalizeResources) -> Result<()> {
     finalize_on_mta(
         resources,
@@ -231,6 +255,12 @@ impl Capture {
                 );
                 Ok(Self::Synthetic(width, height, 0))
             }
+        }
+    }
+    fn encoding_device(&self) -> Option<windows::Win32::Graphics::Direct3D11::ID3D11Device> {
+        match self {
+            Self::Spout(receiver) => Some(receiver.encoding_device()),
+            _ => None,
         }
     }
     fn dimensions(&self) -> (u32, u32) {
@@ -348,6 +378,8 @@ struct PendingVideo {
 
 struct Encoder {
     writer: Option<IMFSinkWriter>,
+    hardware: Option<Hardware>,
+    info: Option<VideoEncoderInfo>,
     media: Option<Media>,
     mta: Option<MtaUsage>,
     video: u32,
@@ -364,6 +396,60 @@ struct Encoder {
 }
 impl Encoder {
     fn create(path: &Path, width: u32, height: u32, fps: u32, bitrate: u32) -> Result<Self> {
+        Self::create_on_device(path, width, height, fps, bitrate, None)
+    }
+    fn create_on_device(
+        path: &Path,
+        width: u32,
+        height: u32,
+        fps: u32,
+        bitrate: u32,
+        capture_device: Option<&windows::Win32::Graphics::Direct3D11::ID3D11Device>,
+    ) -> Result<Self> {
+        // Local MFT registration is process-scoped. Serialize only topology
+        // setup, including software/AAC setup, and unregister before releasing
+        // this lock. No MutexGuard ever crosses to the native finalizer.
+        let _setup = ENCODER_SETUP.lock().unwrap();
+        Hardware::ensure_registration_available()?;
+        let mut attempted_hardware = false;
+        let result = Self::create_attempt(
+            path,
+            width,
+            height,
+            fps,
+            bitrate,
+            capture_device,
+            true,
+            &mut attempted_hardware,
+        );
+        match result {
+            Ok(encoder) => Ok(encoder),
+            Err(error) if attempted_hardware && finalizers().available() => {
+                Hardware::ensure_registration_available()?;
+                // The prior attempt owns this new output path and its native
+                // writer has been released before reopening it for software.
+                let reason = format!("{error:#}");
+                let mut encoder = Self::create_attempt(
+                    path, width, height, fps, bitrate, None, false, &mut false,
+                )?;
+                if let Some(info) = &mut encoder.info {
+                    info.fallback_reason = Some(reason);
+                }
+                Ok(encoder)
+            }
+            Err(error) => Err(error),
+        }
+    }
+    fn create_attempt(
+        path: &Path,
+        width: u32,
+        height: u32,
+        fps: u32,
+        bitrate: u32,
+        capture_device: Option<&windows::Win32::Graphics::Direct3D11::ID3D11Device>,
+        allow_hardware: bool,
+        attempted_hardware: &mut bool,
+    ) -> Result<Self> {
         ensure!(
             finalizers().available(),
             "未完了の動画保存があるため、新しい録画を開始できません。音声WAVは保持されています。解消しない場合はVSMを再起動してください"
@@ -372,6 +458,15 @@ impl Encoder {
         // independently of the calling worker's Media guard.
         let mta = MtaUsage::open()?;
         let media = Media::open()?;
+        let (hardware, hardware_unavailable) = if allow_hardware && width > 0 && height > 0 {
+            match Hardware::open(capture_device) {
+                Ok(hardware) => (Some(hardware), None),
+                Err(error) => (None, Some(format!("{error:#}"))),
+            }
+        } else {
+            (None, None)
+        };
+        *attempted_hardware = hardware.is_some();
         let filename: Vec<u16> = path
             .as_os_str()
             .to_string_lossy()
@@ -382,11 +477,10 @@ impl Encoder {
             let mut attributes = None;
             MFCreateAttributes(&mut attributes, 3)?;
             let attributes = attributes.unwrap();
-            // Input samples are CPU-backed NV12. The hardware MFT selected on
-            // supported desktop resolutions accepted samples without encoding
-            // any output and never completed Finalize. Use the verified native
-            // software encoder until a D3D-managed hardware path is implemented.
             attributes.SetUINT32(&MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, 0)?;
+            if let Some(hardware) = &hardware {
+                hardware.configure(&attributes)?;
+            }
             attributes.SetUINT32(&MF_SINK_WRITER_DISABLE_THROTTLING, 1)?;
             // Windows 8+ MPEG-4 sinks support files above 4GiB automatically;
             // no LARGE_MDAT/co64 opt-in exists. Preserve the default non-fragmented
@@ -394,6 +488,13 @@ impl Encoder {
             // https://learn.microsoft.com/windows/win32/medfound/mpeg-4-file-sink
             let writer = MFCreateSinkWriterFromURL(PCWSTR(filename.as_ptr()), None, &attributes)
                 .context("Windows MP4 writer unavailable")?;
+            let mut setup = WriterSetup(Some(FinalizeResources {
+                writer,
+                _hardware: hardware,
+                _media: media,
+                _mta: mta,
+            }));
+            let writer = &setup.0.as_ref().unwrap().writer;
             let video = if width > 0 && height > 0 {
                 let output = MFCreateMediaType()?;
                 output.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)?;
@@ -433,9 +534,31 @@ impl Encoder {
             writer
                 .SetInputMediaType(audio, &input, None)
                 .context("Windows AAC encoder unavailable")?;
+            let info = if let Some(hardware) = &setup.0.as_ref().unwrap()._hardware {
+                Some(hardware.info(writer, video)?)
+            } else if video != u32::MAX {
+                Some(hardware::software_info(
+                    writer,
+                    video,
+                    hardware_unavailable,
+                )?)
+            } else {
+                None
+            };
             writer.BeginWriting()?;
+            if let Some(hardware) = &mut setup.0.as_mut().unwrap()._hardware {
+                hardware.release_registration()?;
+            }
+            let FinalizeResources {
+                writer,
+                _hardware: hardware,
+                _media: media,
+                _mta: mta,
+            } = setup.0.take().unwrap();
             Ok(Self {
                 writer: Some(writer),
+                hardware,
+                info,
                 media: Some(media),
                 mta: Some(mta),
                 video,
@@ -559,14 +682,15 @@ impl Encoder {
 
     fn write(&self, stream: u32, bytes: &[u8], time: i64, duration: i64) -> Result<()> {
         unsafe {
-            let buffer = MFCreateMemoryBuffer(bytes.len().try_into()?)?;
-            let mut pointer = std::ptr::null_mut();
-            buffer.Lock(&mut pointer, None, None)?;
-            std::ptr::copy_nonoverlapping(bytes.as_ptr(), pointer, bytes.len());
-            buffer.Unlock()?;
-            buffer.SetCurrentLength(bytes.len() as u32)?;
-            let sample = MFCreateSample()?;
-            sample.AddBuffer(&buffer)?;
+            let sample = if stream == self.video {
+                if let Some(hardware) = &self.hardware {
+                    hardware.sample(bytes, self.width, self.height)?
+                } else {
+                    memory_sample(bytes)?
+                }
+            } else {
+                memory_sample(bytes)?
+            };
             sample.SetSampleTime(time)?;
             sample.SetSampleDuration(duration)?;
             self.writer
@@ -583,23 +707,34 @@ impl Encoder {
             self.finalized = true;
             // Error recovery still seals any already retained final image. A
             // successful recording calls finish_video with its exact cutoff first.
-            if let Some(previous) = self.pending_video.take() {
-                self.write(
+            let pending_result = if let Some(previous) = self.pending_video.take() {
+                let result = self.write(
                     self.video,
                     &previous.bytes,
                     previous.time_100ns,
                     10_000_000 / self.fps as i64,
-                )?;
-                self.last_video_acquired_qpc_ns = previous.acquired_qpc_ns;
-            }
-            finalize_writer(FinalizeResources {
+                );
+                if result.is_ok() {
+                    self.last_video_acquired_qpc_ns = previous.acquired_qpc_ns;
+                }
+                result
+            } else {
+                Ok(())
+            };
+            let finalization_result = finalize_writer(FinalizeResources {
                 writer: self.writer.take().context("Missing Windows MP4 writer")?,
+                _hardware: self.hardware.take(),
                 _media: self
                     .media
                     .take()
                     .context("Missing Media Foundation lifetime")?,
                 _mta: self.mta.take().context("Missing COM MTA lifetime")?,
-            })?;
+            });
+            match (pending_result, finalization_result) {
+                (Err(write), Err(finish)) => anyhow::bail!("{write:#}; {finish:#}"),
+                (Err(error), _) | (_, Err(error)) => return Err(error),
+                _ => {}
+            }
         }
         Ok(())
     }
@@ -607,6 +742,19 @@ impl Encoder {
 impl Drop for Encoder {
     fn drop(&mut self) {
         let _ = self.finish();
+    }
+}
+fn memory_sample(bytes: &[u8]) -> Result<IMFSample> {
+    unsafe {
+        let buffer = MFCreateMemoryBuffer(bytes.len().try_into()?)?;
+        let mut pointer = std::ptr::null_mut();
+        buffer.Lock(&mut pointer, None, None)?;
+        std::ptr::copy_nonoverlapping(bytes.as_ptr(), pointer, bytes.len());
+        buffer.Unlock()?;
+        buffer.SetCurrentLength(bytes.len() as u32)?;
+        let sample = MFCreateSample()?;
+        sample.AddBuffer(&buffer)?;
+        Ok(sample)
     }
 }
 unsafe fn video_attributes(
@@ -705,7 +853,15 @@ fn run(
         .read(config.fps)?
         .context("Spout映像がまだ到着していません。送信元のカメラを開いてください")?;
     set_latest(latest, width, height, first);
-    let mut encoder = Encoder::create(&path, width, height, config.fps, config.bitrate)?;
+    let capture_device = capture.encoding_device();
+    let mut encoder = Encoder::create_on_device(
+        &path,
+        width,
+        height,
+        config.fps,
+        config.bitrate,
+        capture_device.as_ref(),
+    )?;
     let origin = if config.start_qpc_ns <= 0 {
         if let Some(frame) = capture.read(config.fps)? {
             set_latest(latest, width, height, frame);
@@ -734,6 +890,7 @@ fn run(
         height,
         origin_qpc_ns: origin,
         frames: encoder.video_frames,
+        encoder: encoder.info.clone(),
         ..Default::default()
     };
     let _ = ready.send(Ok(()));
@@ -924,6 +1081,7 @@ fn run(
         video_timestamp_basis: "receiver_texture_acquisition_qpc_before_cpu_readback",
         first_video_acquired_qpc_ns,
         last_video_acquired_qpc_ns: encoder.last_video_acquired_qpc_ns,
+        encoder: encoder.info.clone(),
         video_codec: "H.264",
         audio_codec: "AAC",
         warning,
@@ -996,6 +1154,84 @@ mod tests {
         assert_eq!(calls.load(Ordering::Relaxed), 1);
         assert!(registry.available());
         Ok(())
+    }
+
+    #[test]
+    fn failed_native_setup_releases_registration_before_another_recording() -> Result<()> {
+        use std::time::{SystemTime, UNIX_EPOCH};
+        let _com = Com::open()?;
+        let root = std::env::temp_dir().join(format!(
+            "vsm-failed-setup-{}-{}",
+            std::process::id(),
+            SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos()
+        ));
+        std::fs::create_dir(&root)?;
+        let result = (|| -> Result<()> {
+            // Zero fps is rejected by both hardware and software topology setup,
+            // after a native output writer has already been created.
+            let started = Instant::now();
+            ensure!(
+                Encoder::create(&root.join("invalid.mp4"), 128, 72, 0, 500_000).is_err(),
+                "invalid native setup unexpectedly succeeded"
+            );
+            ensure!(
+                started.elapsed() < Duration::from_secs(5),
+                "failed setup blocked cleanup"
+            );
+            ensure!(finalizers().available(), "setup retained a native writer");
+            Hardware::ensure_registration_available()?;
+            let mut next = Encoder::create(&root.join("next.m4a"), 0, 0, 30, 0)?;
+            next.audio_bytes(&[0; 4 * 4_800])?;
+            next.finish()?;
+            Ok(())
+        })();
+        let _ = std::fs::remove_dir_all(&root);
+        result
+    }
+
+    #[test]
+    fn software_fallback_is_classified_from_the_actual_transform() -> Result<()> {
+        use std::time::{SystemTime, UNIX_EPOCH};
+        let _com = Com::open()?;
+        let path = std::env::temp_dir().join(format!(
+            "vsm-software-topology-{}-{}.mp4",
+            std::process::id(),
+            SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos()
+        ));
+        let result = (|| -> Result<()> {
+            let setup = ENCODER_SETUP.lock().unwrap();
+            let mut encoder =
+                Encoder::create_attempt(&path, 128, 72, 30, 500_000, None, false, &mut false)?;
+            drop(setup);
+            let info = encoder
+                .info
+                .as_ref()
+                .context("missing software encoder info")?;
+            ensure!(
+                info.backend == "media_foundation_software" && info.adapter.is_none(),
+                "software topology was misclassified: {info:?}"
+            );
+            encoder.video(
+                &VideoFrame {
+                    width: 128,
+                    height: 72,
+                    qpc_ns: now_ns(),
+                    bgra: Arc::new(pixels::synthetic(128, 72, 0, 30)),
+                },
+                0,
+            )?;
+            encoder.audio_bytes(&[0; 4 * 4_800])?;
+            encoder.finish_video(1_000_000)?;
+            encoder.finish()?;
+            let decoded = decode_check(&path)?;
+            ensure!(
+                decoded.video_frames > 0 && decoded.audio_frames > 0,
+                "empty software fallback"
+            );
+            Ok(())
+        })();
+        let _ = std::fs::remove_file(&path);
+        result
     }
 
     #[test]

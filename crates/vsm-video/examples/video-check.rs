@@ -3,7 +3,12 @@
 mod spout_sender;
 #[cfg(windows)]
 fn main() -> anyhow::Result<()> {
-    use std::{path::Path, thread, time::Duration};
+    use std::{
+        io::Write,
+        path::Path,
+        thread,
+        time::{Duration, Instant},
+    };
     use vsm_video::{Recorder, VideoConfig, VideoSource};
     let args: Vec<String> = std::env::args().collect();
     match args.get(1).map(String::as_str) {
@@ -36,14 +41,17 @@ fn main() -> anyhow::Result<()> {
         }
         Some(
             mode @ ("record-synthetic" | "record-auto" | "record-spout-test" | "record-spout-drop"
-            | "record-vrchat"),
+            | "record-vrchat" | "record-benchmark"),
         ) => {
             let path = Path::new(args.get(2).ok_or_else(|| anyhow::anyhow!("Missing path"))?);
             let seconds: f64 = args.get(3).map_or(Ok(5.), |s| s.parse())?;
             anyhow::ensure!(
-                (1.0..=60.0).contains(&seconds),
-                "Duration must be 1–60 seconds"
+                (1.0..=3600.0).contains(&seconds),
+                "Duration must be 1–3600 seconds"
             );
+            let fps: u32 = args.get(4).map_or(Ok(30), |s| s.parse())?;
+            let bitrate: u32 = args.get(5).map_or(Ok(3_000_000), |s| s.parse())?;
+            anyhow::ensure!((1..=60).contains(&fps), "Frame rate must be 1–60 fps");
             let sender = if mode.starts_with("record-spout-") {
                 Some(spout_sender::RunningSender::start()?)
             } else {
@@ -72,27 +80,33 @@ fn main() -> anyhow::Result<()> {
                     sender_name: sender.name.clone(),
                 }
             } else {
-                VideoSource::Synthetic {
-                    width: 640,
-                    height: 360,
-                }
+                let (width, height) = if mode == "record-benchmark" {
+                    (1920, 1080)
+                } else {
+                    (640, 360)
+                };
+                VideoSource::Synthetic { width, height }
             };
-            let requested_origin = if matches!(mode, "record-auto" | "record-vrchat") {
-                0
-            } else {
-                vsm_video::now_ns()
-            };
+            let requested_origin =
+                if matches!(mode, "record-auto" | "record-vrchat" | "record-benchmark") {
+                    0
+                } else {
+                    vsm_video::now_ns()
+                };
+            let encoding_started = Instant::now();
             let mut recorder = Recorder::start(
                 path,
                 VideoConfig {
                     source,
-                    fps: 30,
-                    bitrate: 3_000_000,
+                    fps,
+                    bitrate,
                     start_qpc_ns: requested_origin,
                     audio_offset_ns: 0,
                 },
             )?;
             let origin = recorder.status().origin_qpc_ns;
+            println!("encoder_selected={:?}", recorder.status().encoder);
+            std::io::stdout().flush()?;
             let sender = if mode == "record-spout-drop" {
                 let sender = sender.unwrap();
                 thread::spawn(move || {
@@ -125,7 +139,24 @@ fn main() -> anyhow::Result<()> {
                 }
                 Ok(())
             });
-            let report = recorder.stop_at(origin + (seconds * 1e9) as i64)?;
+            let cutoff = origin + (seconds * 1e9) as i64;
+            recorder.request_stop_at(cutoff);
+            // Long-running developer checks expose progress without an IPC
+            // server, microphone, or extra product setting.
+            if seconds >= 120. {
+                while vsm_video::now_ns() < cutoff && recorder.status().active {
+                    let remaining = (cutoff - vsm_video::now_ns()).max(0) as u64;
+                    thread::sleep(Duration::from_nanos(remaining.min(30_000_000_000)));
+                    println!("recording_progress={:?}", recorder.status());
+                    std::io::stdout().flush()?;
+                }
+            }
+            let report = recorder.stop_at(cutoff)?;
+            println!(
+                "encoding_finished_seconds={:.3}",
+                encoding_started.elapsed().as_secs_f64()
+            );
+            std::io::stdout().flush()?;
             producer
                 .join()
                 .map_err(|_| anyhow::anyhow!("Audio fixture producer panicked"))??;
@@ -135,12 +166,13 @@ fn main() -> anyhow::Result<()> {
                     "Sender loss did not produce a saved warning report"
                 );
                 anyhow::ensure!(
-                    report.video_frames <= (seconds * 30.).ceil() as u64,
+                    report.video_frames <= (seconds * fps as f64).ceil() as u64,
                     "Sender-loss recording exceeded cutoff"
                 );
             } else {
                 anyhow::ensure!(
-                    report.video_frames > 0 && report.video_frames <= (seconds * 30.).ceil() as u64,
+                    report.video_frames > 0
+                        && report.video_frames <= (seconds * fps as f64).ceil() as u64,
                     "VFR video frame count exceeds its work budget"
                 );
                 anyhow::ensure!(
@@ -153,7 +185,7 @@ fn main() -> anyhow::Result<()> {
                 // Real camera acquisition is VFR. The Windows MP4 sink uses
                 // a 30 kHz video timebase, so allow one media tick plus 100 ns
                 // conversion rounding; synthetic fixtures retain exact checks.
-                let tolerance = if mode == "record-vrchat" {
+                let tolerance = if matches!(mode, "record-vrchat" | "record-benchmark") {
                     (10_000_000i64 + 30_000 - 1) / 30_000 + 2
                 } else {
                     1
@@ -183,7 +215,7 @@ fn main() -> anyhow::Result<()> {
             drop(sender);
         }
         _ => anyhow::bail!(
-            "Usage: video-check senders | inspect <mp4> | decode-check <mp4> | record-synthetic <mp4> [seconds] | record-auto <mp4> [seconds] | record-spout-test <mp4> [seconds] | record-spout-drop <mp4> [seconds] | record-vrchat <mp4> [seconds] | spout-sender [seconds]"
+            "Usage: video-check senders | inspect <mp4> | decode-check <mp4> | record-synthetic <mp4> [seconds] | record-auto <mp4> [seconds] | record-spout-test <mp4> [seconds] | record-spout-drop <mp4> [seconds] | record-vrchat <mp4> [seconds] [fps] [bitrate] | record-benchmark <mp4> [seconds] [fps] [bitrate] | spout-sender [seconds]"
         ),
     }
     Ok(())

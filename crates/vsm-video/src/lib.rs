@@ -70,8 +70,20 @@ impl VideoConfig {
     }
 }
 
+/// The encoder actually selected for this recording, rather than a request
+/// to allow hardware transforms. Adapter identifiers are diagnostic metadata.
+#[derive(Clone, Debug, Serialize)]
+pub struct VideoEncoderInfo {
+    pub backend: &'static str,
+    pub name: String,
+    pub adapter: Option<String>,
+    pub adapter_luid: Option<String>,
+    pub fallback_reason: Option<String>,
+}
+
 #[derive(Clone, Debug, Default, Serialize)]
 pub struct VideoStatus {
+    pub encoder: Option<VideoEncoderInfo>,
     pub active: bool,
     pub origin_qpc_ns: i64,
     pub end_qpc_ns: Option<i64>,
@@ -91,6 +103,7 @@ pub struct VideoStatus {
 }
 #[derive(Clone, Debug, Serialize)]
 pub struct VideoReport {
+    pub encoder: Option<VideoEncoderInfo>,
     pub path: String,
     pub width: u32,
     pub height: u32,
