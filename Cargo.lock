@@ -4503,9 +4503,12 @@ version = "0.2.0"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
+ "cc",
  "chrono",
  "fs2",
  "if-addrs",
+ "libc",
+ "pkg-config",
  "reqwest 0.12.28",
  "serde",
  "serde_json",
@@ -4539,7 +4542,11 @@ name = "vsm-video"
 version = "0.2.0"
 dependencies = [
  "anyhow",
+ "cc",
+ "libc",
+ "pkg-config",
  "serde",
+ "serde_json",
  "windows",
 ]
 

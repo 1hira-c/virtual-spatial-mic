@@ -74,7 +74,7 @@ pub struct VideoRecording {
     settings_path: PathBuf,
     recorder: Option<Recorder>,
     game_recorder: Option<AudioRecorder>,
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     game_capture: Option<vsm_live::game_audio::GameAudioCapture>,
     finalizer: Option<JoinHandle<()>>,
     preview: AutoPreview,
@@ -99,7 +99,7 @@ impl VideoRecording {
             settings_path,
             recorder: None,
             game_recorder: None,
-            #[cfg(windows)]
+            #[cfg(any(windows, target_os = "linux"))]
             game_capture: None,
             finalizer: None,
             preview,
@@ -172,7 +172,7 @@ impl VideoRecording {
             .unwrap_or(requested)
     }
     pub fn failed(&self) -> bool {
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "linux"))]
         if self
             .game_capture
             .as_ref()
@@ -287,7 +287,7 @@ impl VideoRecording {
             .as_ref()
             .map(|path| AudioRecorder::prepare(path))
             .transpose()?;
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "linux"))]
         let game_capture = if let Some(game) = &game_recorder {
             let sink = game.audio_sink();
             Some(vsm_live::game_audio::GameAudioCapture::start(Arc::new(
@@ -342,7 +342,7 @@ impl VideoRecording {
         });
         self.recorder = Some(recorder);
         self.game_recorder = game_recorder;
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "linux"))]
         {
             self.game_capture = game_capture;
         }
@@ -365,7 +365,7 @@ impl VideoRecording {
         // encoder finalization and capture shutdown can block, so none of those
         // waits may run while the caller holds the desktop Studio mutex.
         let tap = self.tap.clone();
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "linux"))]
         let game_capture = self.game_capture.take();
         let game_recorder = self.game_recorder.take();
         let resume_preview = self.preview.resume_after_recording();
@@ -376,9 +376,9 @@ impl VideoRecording {
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> Result<Value> {
                 let stopped = recorder.stop_at(cutoff);
                 *tap.lock().unwrap() = None;
-                #[cfg(windows)]
+                #[cfg(any(windows, target_os = "linux"))]
                 let game_capture = game_capture.map(|capture| capture.status());
-                #[cfg(not(windows))]
+                #[cfg(not(any(windows, target_os = "linux")))]
                 let game_capture: Option<Value> = None;
                 let game_stopped = game_recorder.map(|mut game| game.stop_at(cutoff));
                 save_recording(&active, stopped, game_stopped, game_capture, &reason)

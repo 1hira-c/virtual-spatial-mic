@@ -1,7 +1,9 @@
-//! Windows-native Spout reception and H.264/AAC MP4 recording.
+//! Spout reception and H.264/AAC MP4 recording.
 //!
-//! Input audio uses the capture/source QPC timestamp, not its delayed monitor
-//! presentation timestamp. Video and audio are then written on the same clock.
+//! Windows uses D3D11/Media Foundation. Linux's `linux-native` feature receives
+//! Spout2PW PipeWire streams and uses isolated LGPL FFmpeg libraries. Input audio
+//! uses the capture clock, not the delayed monitor presentation clock. Legacy
+//! `qpc_ns` fields contain CLOCK_MONOTONIC nanoseconds on Linux.
 
 use anyhow::{Result, ensure};
 use serde::Serialize;
@@ -14,6 +16,8 @@ use std::{
     thread::JoinHandle,
 };
 
+#[cfg(all(target_os = "linux", feature = "linux-native"))]
+mod linux;
 #[cfg(windows)]
 mod platform;
 #[cfg(windows)]
@@ -189,9 +193,16 @@ impl AudioRecorder {
         ensure!(!path.exists(), "Audio output already exists");
         platform::prepare_audio(path)
     }
-    #[cfg(not(windows))]
+    #[cfg(all(target_os = "linux", feature = "linux-native"))]
+    pub fn prepare(path: &Path) -> Result<Self> {
+        ensure!(!path.exists(), "Audio output already exists");
+        linux::prepare_audio(path)
+    }
+    #[cfg(not(any(windows, all(target_os = "linux", feature = "linux-native"))))]
     pub fn prepare(_path: &Path) -> Result<Self> {
-        anyhow::bail!("Game audio recording currently requires Windows")
+        anyhow::bail!(
+            "Native audio recording requires Windows or Linux with the linux-native feature; see docs/linux.md"
+        )
     }
     pub fn begin_at(&self, origin_qpc_ns: i64) -> Result<()> {
         let mut status = self.sink.status.lock().unwrap();
@@ -250,9 +261,17 @@ impl Recorder {
         ensure!(!path.exists(), "Video output already exists");
         platform::start(path, config)
     }
-    #[cfg(not(windows))]
+    #[cfg(all(target_os = "linux", feature = "linux-native"))]
+    pub fn start(path: &Path, config: VideoConfig) -> Result<Self> {
+        config.validate()?;
+        ensure!(!path.exists(), "Video output already exists");
+        linux::start(path, config)
+    }
+    #[cfg(not(any(windows, all(target_os = "linux", feature = "linux-native"))))]
     pub fn start(_path: &Path, _config: VideoConfig) -> Result<Self> {
-        anyhow::bail!("Standalone video recording currently requires Windows")
+        anyhow::bail!(
+            "Native video recording requires Windows or Linux with the linux-native feature; see docs/linux.md"
+        )
     }
     pub fn audio_sink(&self) -> AudioSink {
         self.sink.clone()
@@ -298,9 +317,15 @@ impl Preview {
     pub fn open(source: VideoSource) -> Result<Self> {
         platform::preview(source)
     }
-    #[cfg(not(windows))]
+    #[cfg(all(target_os = "linux", feature = "linux-native"))]
+    pub fn open(source: VideoSource) -> Result<Self> {
+        linux::preview(source)
+    }
+    #[cfg(not(any(windows, all(target_os = "linux", feature = "linux-native"))))]
     pub fn open(_source: VideoSource) -> Result<Self> {
-        anyhow::bail!("Video preview currently requires Windows")
+        anyhow::bail!(
+            "Video preview requires Windows or Linux with the linux-native feature; see docs/linux.md"
+        )
     }
     pub fn latest_frame(&self) -> Option<VideoFrame> {
         self.latest.lock().unwrap().clone()
@@ -329,7 +354,9 @@ pub struct SenderInfo {
     pub format: u32,
     pub active: bool,
 }
-#[cfg(not(windows))]
+#[cfg(all(target_os = "linux", feature = "linux-native"))]
+pub use linux::list_senders;
+#[cfg(not(any(windows, all(target_os = "linux", feature = "linux-native"))))]
 pub fn list_senders() -> Result<Vec<SenderInfo>> {
     Ok(Vec::new())
 }
@@ -354,7 +381,19 @@ pub fn now_ns() -> i64 {
     unsafe { QueryPerformanceCounter(&mut ticks).expect("QPC counter") };
     (ticks as i128 * 1_000_000_000 / frequency as i128) as i64
 }
-#[cfg(not(windows))]
+#[cfg(target_os = "linux")]
+pub fn now_ns() -> i64 {
+    let mut time = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    assert_eq!(
+        unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut time) },
+        0
+    );
+    time.tv_sec * 1_000_000_000 + time.tv_nsec
+}
+#[cfg(not(any(windows, target_os = "linux")))]
 pub fn now_ns() -> i64 {
     0
 }

@@ -193,6 +193,7 @@ impl VideoPacer {
         self.next = slot + 1;
         Some(slot)
     }
+    #[cfg(windows)]
     pub fn next_ns(&self, origin: i64, fps: u32) -> i64 {
         origin + (self.next as i128 * 1_000_000_000 / fps as i128) as i64
     }
@@ -224,6 +225,7 @@ impl VideoTimeline {
         Some(time)
     }
 }
+#[cfg(any(windows, test))]
 pub(crate) fn video_duration_100ns(start: i64, next_or_cutoff: i64) -> Result<i64> {
     ensure!(
         next_or_cutoff > start,

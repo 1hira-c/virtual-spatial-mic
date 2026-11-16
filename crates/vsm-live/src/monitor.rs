@@ -46,6 +46,7 @@ impl Monitor {
         let stop = Arc::new(AtomicBool::new(false));
         let data = state.clone();
         let cancel = stop.clone();
+        #[cfg(any(windows, all(target_os = "linux", feature = "linux-native")))]
         let gate = mute_signal.clone();
         let worker = thread::Builder::new()
             .name("vsm-monitor".into())
@@ -65,48 +66,18 @@ impl Monitor {
                             };
                             last = Instant::now();
                             let mut samples = vec![0.; count as usize * 2];
-                            {
-                                let mut state = data.lock().unwrap();
-                                state.ready = true;
-                                if gate.load(Ordering::Acquire) {
-                                    clear_pending(&mut state);
-                                }
-                                for i in 0..count as usize {
-                                    let at = now + i as i64 * 1_000_000_000 / 48000;
-                                    while state.blocks.front().is_some_and(|b| {
-                                        b.at + (b.samples.len() / 2) as i64 * 1_000_000_000 / 48000
-                                            < at - 100_000_000
-                                    }) {
-                                        let b = state.blocks.pop_front().unwrap();
-                                        state.queued -= b.samples.len() / 2 - b.cursor;
-                                        state.dropped += 1;
-                                    }
-                                    let Some(block) = state.blocks.front_mut() else {
-                                        break;
-                                    };
-                                    if block.at + block.cursor as i64 * 1_000_000_000 / 48000 > at {
-                                        continue;
-                                    }
-                                    samples[i * 2] = block.samples[block.cursor * 2];
-                                    samples[i * 2 + 1] = block.samples[block.cursor * 2 + 1];
-                                    block.cursor += 1;
-                                    let end = block.cursor * 2 == block.samples.len();
-                                    state.queued -= 1;
-                                    state.delivered += 1;
-                                    if end {
-                                        state.blocks.pop_front();
-                                    }
-                                }
-                            }
-                            // A mute may arrive while this render buffer is assembled.
-                            if gate.load(Ordering::Acquire) {
-                                samples.fill(0.);
-                            }
+                            render(&data, &gate, &mut samples, now);
                             output.write(&samples)?;
                         }
                         Ok(())
                     }
-                    #[cfg(not(windows))]
+                    #[cfg(all(target_os = "linux", feature = "linux-native"))]
+                    {
+                        crate::pipewire::play(&endpoint, &cancel, |samples, now| {
+                            render(&data, &gate, samples, now);
+                        })
+                    }
+                    #[cfg(not(any(windows, all(target_os = "linux", feature = "linux-native"))))]
                     {
                         let _ = (&endpoint, &cancel);
                         anyhow::bail!("このOSのライブ出力は未実装です")
@@ -160,6 +131,42 @@ fn clear_pending(state: &mut State) {
     state.dropped += state.blocks.len() as u64;
     state.blocks.clear();
     state.queued = 0;
+}
+#[cfg(any(windows, all(target_os = "linux", feature = "linux-native")))]
+fn render(data: &Mutex<State>, gate: &AtomicBool, samples: &mut [f32], now: i64) {
+    let mut state = data.lock().unwrap();
+    state.ready = true;
+    if gate.load(Ordering::Acquire) {
+        clear_pending(&mut state);
+    }
+    for i in 0..samples.len() / 2 {
+        let at = now + i as i64 * 1_000_000_000 / 48000;
+        while state.blocks.front().is_some_and(|b| {
+            b.at + (b.samples.len() / 2) as i64 * 1_000_000_000 / 48000 < at - 100_000_000
+        }) {
+            let block = state.blocks.pop_front().unwrap();
+            state.queued -= block.samples.len() / 2 - block.cursor;
+            state.dropped += 1;
+        }
+        let Some(block) = state.blocks.front_mut() else {
+            break;
+        };
+        if block.at + block.cursor as i64 * 1_000_000_000 / 48000 > at {
+            continue;
+        }
+        samples[i * 2] = block.samples[block.cursor * 2];
+        samples[i * 2 + 1] = block.samples[block.cursor * 2 + 1];
+        block.cursor += 1;
+        let end = block.cursor * 2 == block.samples.len();
+        state.queued -= 1;
+        state.delivered += 1;
+        if end {
+            state.blocks.pop_front();
+        }
+    }
+    if gate.load(Ordering::Acquire) {
+        samples.fill(0.);
+    }
 }
 impl Drop for Monitor {
     fn drop(&mut self) {

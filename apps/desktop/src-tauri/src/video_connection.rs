@@ -232,17 +232,16 @@ fn run(state: Arc<Mutex<State>>, cancel: Arc<AtomicBool>, suspended: Arc<AtomicB
                         json!({"active":false,"state":"waiting","sender_name":"","error":error.to_string()}),
                         None,
                     );
-                    None
+                    continue;
                 }
             }
         };
         let Some((name, source)) = candidate else {
-            publish(
-                &state,
-                &next,
-                json!({"active":false,"state":"waiting","sender_name":"","error":"VRChatのSpout映像を待っています"}),
-                None,
-            );
+            #[cfg(target_os = "linux")]
+            let waiting = crate::linux_spout::waiting_status();
+            #[cfg(not(target_os = "linux"))]
+            let waiting = json!({"active":false,"state":"waiting","sender_name":"","error":"VRChatのSpout映像を待っています"});
+            publish(&state, &next, waiting, None);
             continue;
         };
         publish(
@@ -318,7 +317,7 @@ mod tests {
             "VRCSender2"
         );
     }
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     #[test]
     fn synthetic_auto_preview_reconnects_and_rejects_stale_generations() {
         fn frame(preview: &AutoPreview) -> VideoFrame {

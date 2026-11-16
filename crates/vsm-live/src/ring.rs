@@ -73,6 +73,7 @@ struct Take {
     previous_device: u64,
     previous_valid: bool,
     first_audio: i64,
+    first_audio_valid: bool,
     last_audio: i64,
     last_flush: Instant,
 }
@@ -129,6 +130,7 @@ impl Take {
             previous_device: 0,
             previous_valid: false,
             first_audio: -1,
+            first_audio_valid: false,
             last_audio: -1,
             last_flush: Instant::now(),
         })
@@ -177,7 +179,10 @@ impl Take {
                     self.raw_base = engine_frame;
                     self.raw_next = engine_frame;
                     self.raw_started = true;
-                    self.first_audio = row["recorded_time_ns"].as_i64().unwrap_or(-1);
+                    let first = row["recorded_time_ns"].as_i64();
+                    self.first_audio = first.unwrap_or(-1);
+                    self.first_audio_valid =
+                        first.is_some() && row["timestamp_valid"].as_bool().unwrap_or(false);
                 }
                 row["packet_sequence"] = json!(self.sequence);
                 self.sequence += 1;
@@ -250,7 +255,9 @@ impl Take {
         self.report["last_audio_time_ns"] = json!(self.last_audio);
         let start = self.report["recording_start_qpc_ns"].as_i64().unwrap_or(0)
             - self.report["session_origin_ns"].as_i64().unwrap_or(0);
-        self.report["actual_preroll_seconds"] = json!(if self.first_audio >= 0 {
+        // Capture clocks are quantized to 100 ns, so a valid first packet can
+        // precede the nanosecond engine origin. Do not use its sign as validity.
+        self.report["actual_preroll_seconds"] = json!(if self.first_audio_valid {
             ((start - self.first_audio) as f64 / 1e9).max(0.)
         } else {
             0.

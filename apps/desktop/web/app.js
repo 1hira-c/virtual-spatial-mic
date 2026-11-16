@@ -1,5 +1,8 @@
 'use strict';
 const { invoke, convertFileSrc } = window.__TAURI__.core;
+// Linux playback URLs come from the scoped loopback media service. Other
+// platforms continue to use Tauri's native asset protocol.
+const mediaSource = source => /^http:\/\/127\.0\.0\.1:\d+\/vsm-media\//.test(source) ? source : convertFileSrc(source);
 const el = id => document.getElementById(id);
 const setText = (id, text) => {
   const node = el(id);
@@ -306,7 +309,8 @@ function updateVideoState() {
   const connected = videoConnected(video);
   const size = connection.width && connection.height ? ` · ${connection.width}×${connection.height}` : '';
   const saveError = status.state === 'waiting' ? '' : status.error;
-  let text = !video.enabled ? '待機中' : connected ? `接続済み${size}` : connection.state === 'connecting' ? '接続中…' : '探しています…';
+  const waitingLabel = { bridge_missing: 'Spout2PWの準備が必要です', vrchat_not_running: 'VRChatの起動待ち', error: '映像接続エラー' }[connection.state] || (connection.state === 'connecting' ? '接続中…' : '探しています…');
+  let text = !video.enabled ? '待機中' : connected ? `接続済み${size}` : waitingLabel;
   let errorMessage = '';
   if (status.state === 'finalizing') text = '保存中…';
   else if (status.active) text = `録画中${size}`;
@@ -319,7 +323,7 @@ function updateVideoState() {
   }
   el('video-state').textContent = text;
   el('video-state').title = connection.error || '';
-  el('video-preview-hint').textContent = connected ? '映像を待っています…' : 'VRChatでカメラを開き、Spout出力をONにしてください';
+  el('video-preview-hint').textContent = connected ? '映像を待っています…' : connection.hint || connection.error || 'VRChatでカメラを開き、Spout出力をONにしてください';
   if (!connected) clearVideoPreview();
   const errorKey = errorMessage ? `${status.state}:${errorMessage}` : '';
   if (errorKey && errorKey !== lastVideoError) notice(errorMessage);
@@ -616,7 +620,7 @@ async function ensureGameAudio() {
     const path = await invoke('recording_game_audio', { path: row.directory });
     if (generation !== gameAudioGeneration || mainGeneration !== playerGeneration || !gameAudioVisible()) return;
     const game = el('game-audio-player');
-    game.src = convertFileSrc(path);
+    game.src = mediaSource(path);
     game.load();
     syncVideoAudio();
     if (game.readyState >= 1) {
@@ -678,7 +682,7 @@ async function syncPlayer(autoplay = false) {
           : await invoke('recording_audio', { path: row.directory, original: !!original });
         // A slower previous selection must never replace the current recording.
         if (generation !== playerGeneration) return;
-        player.src = convertFileSrc(path);
+        player.src = mediaSource(path);
         player.load();
         el('player').hidden = video;
         el('video-player').hidden = !video;

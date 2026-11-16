@@ -45,15 +45,16 @@ try {
     $licenses = Join-Path $app 'licenses'
     New-Item -ItemType Directory -Force $app,$licenses | Out-Null
     Copy-Item -LiteralPath target/release/vsm.exe,target/release/vsm-native.exe,LICENSE -Destination $app
-    # The scope document links into the repository; the package keeps notices in licenses/.
-    (Get-Content -LiteralPath LICENSES.md -Raw).Replace('](docs/third-party/', '](licenses/') | Set-Content -LiteralPath (Join-Path $app 'LICENSES.md') -Encoding utf8
-    Copy-Item -LiteralPath docs/studio.md -Destination (Join-Path $app 'README.md')
-    Copy-Item -LiteralPath docs/obs-live.md -Destination (Join-Path $app 'OBS.md')
-    foreach ($file in @('rust-NOTICES.txt','rust-dependencies.json','MPL-2.0.txt','Apache-2.0.txt','SADIE-II-NOTICE.txt','libmysofa-BSD-3-Clause.txt','Spout-BSD-2-Clause.txt','Spout-NOTICE.txt')) {
-        Copy-Item -LiteralPath (Join-Path 'docs/third-party' $file) -Destination $licenses
-    }
     $commit = git -c ("safe.directory=" + $project) rev-parse --verify --quiet HEAD
     if ($LASTEXITCODE) { $commit = $null }
+    $sourceRef = if ($commit) { $commit } else { 'main' }
+    # Keep license texts local; Linux-only build details point to this source revision.
+    (Get-Content -LiteralPath LICENSES.md -Raw).Replace('](docs/third-party/', '](licenses/').Replace('](docs/linux.md)', "](https://github.com/1hira-c/virtual-spatial-mic/blob/$sourceRef/docs/linux.md)") | Set-Content -LiteralPath (Join-Path $app 'LICENSES.md') -Encoding utf8
+    Copy-Item -LiteralPath docs/studio.md -Destination (Join-Path $app 'README.md')
+    Copy-Item -LiteralPath docs/obs-live.md -Destination (Join-Path $app 'OBS.md')
+    foreach ($file in @('rust-NOTICES.txt','rust-dependencies.json','MPL-2.0.txt','Apache-2.0.txt','SADIE-II-NOTICE.txt','libmysofa-BSD-3-Clause.txt','Spout-BSD-2-Clause.txt','Spout-NOTICE.txt','FFmpeg-LGPL-2.1.txt','OpenH264-BSD-2-Clause.txt')) {
+        Copy-Item -LiteralPath (Join-Path 'docs/third-party' $file) -Destination $licenses
+    }
     $sourceArchive = $null
     if ($Release) {
         $sourceArchive = 'virtual-spatial-mic-' + $version + '-mpl-sources.zip'

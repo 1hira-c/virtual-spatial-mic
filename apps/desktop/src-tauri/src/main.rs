@@ -1,5 +1,9 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+#[cfg(target_os = "linux")]
+mod linux_spout;
+#[cfg(target_os = "linux")]
+mod media;
 mod preview;
 #[cfg(test)]
 mod spout_integration_tests;
@@ -228,6 +232,18 @@ fn plain(path: &Path) -> String {
     }
 }
 
+fn playback_source(app: &tauri::AppHandle, path: &Path) -> Result<String> {
+    #[cfg(target_os = "linux")]
+    {
+        app.state::<media::Media>().source(path)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        app.asset_protocol_scope().allow_file(path)?;
+        Ok(plain(path))
+    }
+}
+
 #[tauri::command]
 async fn studio_status(app: tauri::AppHandle) -> CommandResult<Value> {
     tauri::async_runtime::spawn_blocking(move || {
@@ -276,7 +292,8 @@ async fn audio_devices() -> CommandResult<Value> {
             .unwrap_or_else(|error| json!({"error":format!("{error:#}")}));
         Ok(devices)
     }
-    #[cfg(not(windows))] { Ok(json!({"inputs":[],"outputs":[],"message":"このOSのライブ入力・出力は未対応です。保存済み録音を再処理できます。"})) }
+    #[cfg(target_os = "linux")] { vsm_live::pipewire::devices().map_err(err) }
+    #[cfg(not(any(windows, target_os = "linux")))] { Ok(json!({"inputs":[],"outputs":[],"message":"このOSのライブ入力・出力は未対応です。保存済み録音を再処理できます。"})) }
 }).await.map_err(err)?
 }
 
@@ -409,7 +426,14 @@ async fn input_enable(enabled: bool, app: tauri::AppHandle) -> CommandResult<Val
                 })?;
                 cfg["endpoint_id"] = input_device["endpoint_id"].clone();
             }
-            #[cfg(not(windows))]
+            #[cfg(target_os = "linux")]
+            {
+                input_device = vsm_live::pipewire::vrchat_microphone().map_err(|error| {
+                    format!("VRChatのマイクを確認できません。手動で選んでください：{error:#}")
+                })?;
+                cfg["endpoint_id"] = input_device["endpoint_id"].clone();
+            }
+            #[cfg(not(any(windows, target_os = "linux")))]
             {
                 return Err("このOSではVRChatのマイク自動選択は未対応です".into());
             }
@@ -562,8 +586,7 @@ fn recording_game_audio(
 ) -> CommandResult<String> {
     let root = state.lock().map_err(err)?.authorize(&path).map_err(err)?;
     let audio = session::game_audio_path(&root).map_err(err)?;
-    app.asset_protocol_scope().allow_file(&audio).map_err(err)?;
-    Ok(plain(&audio))
+    playback_source(&app, &audio).map_err(err)
 }
 
 #[tauri::command]
@@ -574,8 +597,7 @@ fn recording_video(
 ) -> CommandResult<String> {
     let root = state.lock().map_err(err)?.authorize(&path).map_err(err)?;
     let video = session::video_path(&root).map_err(err)?;
-    app.asset_protocol_scope().allow_file(&video).map_err(err)?;
-    Ok(plain(&video))
+    playback_source(&app, &video).map_err(err)
 }
 
 /// Replaces the running link; call with the Studio lock held. Dropping the old
@@ -714,8 +736,7 @@ fn recording_audio(
 ) -> CommandResult<String> {
     let root = state.lock().map_err(err)?.authorize(&path).map_err(err)?;
     let audio = session::audio_path(&root, original).map_err(err)?;
-    app.asset_protocol_scope().allow_file(&audio).map_err(err)?;
-    Ok(plain(&audio))
+    playback_source(&app, &audio).map_err(err)
 }
 
 #[tauri::command]
@@ -775,23 +796,32 @@ fn run() -> Result<()> {
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
         .setup(move |app| {
+            #[cfg(target_os = "linux")]
+            app.manage(media::Media::default());
             // Parse the embedded HRTF before the first input or reprocess needs it.
             thread::Builder::new()
                 .name("vsm-hrtf".into())
                 .spawn(|| drop(vsm_core::dsp::preload()))?;
-            let settings_path = settings_override
-                .clone()
-                .unwrap_or(app.path().app_local_data_dir()?.join("settings.json"));
+            let settings_path = match settings_override.clone() {
+                Some(path) => path,
+                None => app.path().app_local_data_dir()?.join("settings.json"),
+            };
             let mut config = session::load_settings(&settings_path)?;
             let obs_settings_path = settings_path.with_file_name("obs-link.json");
             let obs_settings = obs_link::load_link_settings(&obs_settings_path)?;
             let video = video::VideoRecording::load(settings_path.with_file_name("video.json"))?;
             if config["output_root"] == "" {
-                config["output_root"] = json!(plain(
-                    &app.path()
-                        .document_dir()?
-                        .join("Virtual Spatial Mic/Recordings")
-                ));
+                // Minimal Linux desktops may have no XDG Documents directory.
+                let output_root = app
+                    .path()
+                    .document_dir()
+                    .map(|root| root.join("Virtual Spatial Mic/Recordings"))
+                    .or_else(|_| {
+                        app.path()
+                            .app_local_data_dir()
+                            .map(|root| root.join("Recordings"))
+                    })?;
+                config["output_root"] = json!(plain(&output_root));
             }
             if let Some(root) = fixture["output_root"].as_str() {
                 config["output_root"] = json!(root);

@@ -69,7 +69,7 @@ def generate(destination: Path, metadata_file: Path | None = None):
         check(package)
         manifest = Path(package["manifest_path"]).parent
         files = set()
-        for pattern in ["LICENSE*", "COPYING*", "NOTICE*", "license*", "licence*", "licenses/*"]:
+        for pattern in ["LICENSE*", "LICENCE*", "COPYING*", "NOTICE*", "license*", "licence*", "licenses/*"]:
             files.update(p for p in manifest.glob(pattern) if p.is_file())
         if package.get("license_file"):
             files.add(manifest / package["license_file"])

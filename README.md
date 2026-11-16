@@ -34,6 +34,8 @@ OBSだけでは分からないアバターの口元とカメラの位置関係�
 
 ## 必要なものと制限
 
+以下はWindows版の条件です。Linux / Protonのビルド・導入条件は[Linux手順](docs/linux.md)を参照してください。
+
 - Windows x64、音声入力、ヘッドホンまたはイヤホン
 - VRChatと、モジュールを導入したアバター
 - 単体で動画も録る場合はVRChatのSpout出力（OBS・FFmpeg・Spout SDKのDLLは不要）
@@ -41,9 +43,9 @@ OBSだけでは分からないアバターの口元とカメラの位置関係�
 - OBSで録画する場合はOBS Studio 28以降（VSM用プラグインは不要）
 - 単体版の実行にはWebView2 Runtime
 
-初版は1音源・1カメラを対象とします。Linuxは対応対象外です。デスクトップモードでも実機動作を確認しており、カメラを使った上半身トラッキングとの併用も利用者による動作確認があります。近接効果の専用処理は未実装です。長時間の安定性、映像との同期、状態変更をまたぐ追従は引き続き検証しています。
+初版は1音源・1カメラを対象とします。公開済みの配布物はWindows向けです。現在のソースには、PipeWireとSpout2PWを使う実験的な[Linux / Proton対応](docs/linux.md)があります。デスクトップモードでも実機動作を確認しており、カメラを使った上半身トラッキングとの併用も利用者による動作確認があります。近接効果の専用処理は未実装です。長時間の安定性、映像との同期、状態変更をまたぐ追従は引き続き検証しています。
 
-VRChatの4K映像で自動受信と1分録画、4K合成映像とテスト音で30分連続録画を確認しました。実VRChatでの長時間の映像・音声同期、色、状態変更をまたぐ収録は引き続き確認しています。未リリースのVRChat音声トラックとSpout連動の録画も、実VRChatでの長時間収録は確認中です。
+WindowsではVRChatの4K映像で自動受信と1分録画、4K合成映像とテスト音で30分連続録画を確認しました。Linuxでは実VRChatの1080p映像と複数のゲーム音声ストリームを、AMD VA-APIで録画・保存・復号しています。Linuxの4K安定性、GUI再生の不安定さを含む[検証結果と残件](docs/linux.md)を確認してください。実VRChatでの長時間の映像・音声同期、色、状態変更をまたぐ収録は引き続き確認しています。
 
 モニター出力の処理済み音声は取得時刻から300 ms後に出力するよう予定します。OBSで映像と合わせる場合は、映像側の遅延を収録環境で調整してください。
 
@@ -51,8 +53,8 @@ Windowsでは入力を有効にした際、ファイアウォールの通信許�
 
 ## 開発とライセンス
 
-製品はRust/Tauriで構成し、`cargo` でビルドできます。空間処理にはRustで書かれた [sofar](https://github.com/andreiltd/sofar) と、SADIE II DatabaseのHRTFデータを使います。Spout受信は公式実装を参考にRustで実装し、MP4の生成にはWindowsのMedia Foundationを使います。[ビルド手順と構成](docs/development.md)、[依存物とライセンス](docs/dependencies.md)を参照してください。
+製品はRust/Tauriで構成し、`cargo` でビルドできます。空間処理にはRustで書かれた [sofar](https://github.com/andreiltd/sofar) と、SADIE II DatabaseのHRTFデータを使います。WindowsのSpout受信は公式実装を参考にRustで実装し、MP4の生成にはMedia Foundationを使います。LinuxではSpout2PWのPipeWire出力を独自のRust/Cバックエンドで受信し、専用LGPL FFmpegで録画します。[ビルド手順と構成](docs/development.md)、[依存物とライセンス](docs/dependencies.md)を参照してください。
 
-VSM独自部分は [MIT License](LICENSE) です。第三者コンポーネントはMIT・Apache-2.0・BSDなどの許容型ライセンスと、Tauriが使うMPL-2.0のクレートです。条件とソースの提供については [ライセンスの適用範囲](LICENSES.md) を参照してください。
+VSM独自部分は [MIT License](LICENSE) です。第三者コンポーネントにはMIT・Apache-2.0・BSDなどの許容型ライセンスと、Tauriが使うMPL-2.0のクレートがあります。LinuxではGPL/nonfreeを無効にした専用FFmpegと、別途導入するSpout2PWにLGPLの条件も適用されます。独自部分のMITは維持します。条件とソースの提供については [ライセンスの適用範囲](LICENSES.md) を参照してください。
 
 Virtual Spatial MicはVRChat Inc.との提携・承認関係にない非公式プロジェクトです。VRChatおよび関連する商標は、それぞれの権利者に帰属します。

@@ -321,6 +321,9 @@ main {
   border-bottom: 1px solid var(--md-divider);
 }
 
+.status-group { display: flex; gap: 8px; align-items: center; }
+.hint.recording-note { margin-top: 8px; }
+
 .section-title-group {
   display: flex;
   align-items: center;

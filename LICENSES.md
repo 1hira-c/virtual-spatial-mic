@@ -8,9 +8,12 @@
 | sofarに含まれるlibmysofa由来のコード | [BSD 3-Clause](docs/third-party/libmysofa-BSD-3-Clause.txt) |
 | 埋め込みHRTFデータ（SADIE II D1） | [Apache-2.0](docs/third-party/Apache-2.0.txt)、[表記](docs/third-party/SADIE-II-NOTICE.txt) |
 | Spout受信処理の参照元（Spout2公式SDK） | [BSD 2-Clause](docs/third-party/Spout-BSD-2-Clause.txt)、[表記と参照元](docs/third-party/Spout-NOTICE.txt)。SDKのC++ライブラリ・DLLは含めない |
+| LinuxのPipeWire受信・音声入出力 | 独自C/RustコードはMIT。システムのPipeWire / SPA、EGL / GLES、libdrmに動的リンク |
+| Linuxの映像・音声エンコード | GPL/nonfreeを無効にした専用FFmpeg（[LGPL-2.1-or-later](docs/third-party/FFmpeg-LGPL-2.1.txt)）に動的リンク。H.264はVA-API / NVENCを優先し、ソフトウェア代替はOpenH264（[BSD-2-Clause](docs/third-party/OpenH264-BSD-2-Clause.txt)）。独自コードはMITを維持。GPLのシステムFFmpeg / libx264にはリンクしない。[詳細](docs/linux.md) |
+| Proton内のSpout2PW | 別途取得・実行するLGPL-2.1系のソフトウェア。VSMのソースやWindows配布物には同梱しない。独自フォークも元の各ライセンス・対応ソースを保持する。[詳細](docs/linux.md) |
 | TauriのHTML/CSS処理で使うMPL-2.0クレート5個 | [MPL-2.0](docs/third-party/MPL-2.0.txt)。未改変のソースを配布物と一緒に提供 |
 
-Spoutの共有メモリー・D3D11共有テクスチャの受信は、公式実装の通信仕様を参考にRustで実装しています。参照元のBSD-2-Clauseの著作権表示・条件・免責文を同梱します。MP4の生成はWindows Media FoundationのシステムAPIを使用し、外部エンコーダーは同梱しません。
+WindowsのSpout共有メモリー・D3D11共有テクスチャの受信は、公式実装の通信仕様を参考にRustで実装しています。参照元のBSD-2-Clauseの著作権表示・条件・免責文を同梱します。WindowsのMP4生成はMedia FoundationのシステムAPIを使用し、外部エンコーダーは同梱しません。Linuxの実験ビルドには上表の追加依存があります。既存のWindows用noticeや配布スクリプトだけでLinuxの再配布条件を満たすとは扱いません。
 
 VSMはOBS Studioにリンクせず、OBSのコードやヘッダー由来の定義も含みません。OBSとは、Windowsの音声デバイス（アプリケーション音声キャプチャや仮想オーディオケーブル）と、OBS内蔵のWebSocketサーバーのプロトコルでやり取りするだけです。
 

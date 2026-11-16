@@ -40,4 +40,18 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: rustup show
-      - run: cargo test --locked --release -p vsm-core -p vsm-live
+      - run: cargo test --locked --release -p vsm-core -p vsm-live -p vsm-video
+  linux-native:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Linux audio, video and desktop development dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libpipewire-0.3-dev libspa-0.2-dev libegl1-mesa-dev libgles2-mesa-dev libdrm-dev libva-dev libopenh264-dev nasm ffmpeg libwebkit2gtk-4.1-dev
+      - name: Build isolated LGPL codec libraries (GPL and nonfree disabled)
+        run: python3 tools/build-linux-ffmpeg.py
+      - run: rustup show
+      - run: cargo fmt --all -- --check
+      - run: cargo test --locked --release --workspace --features vsm-video/linux-native,vsm-live/linux-native
+      - run: cargo build --locked --release -p vsm-studio

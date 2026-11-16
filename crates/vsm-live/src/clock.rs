@@ -23,7 +23,19 @@ pub fn frequency() -> i64 {
 pub fn now_ns() -> i64 {
     ((ticks() as i128 * 1_000_000_000) / frequency() as i128) as i64
 }
-#[cfg(not(windows))]
+#[cfg(target_os = "linux")]
+pub fn now_ns() -> i64 {
+    let mut time = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    assert_eq!(
+        unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut time) },
+        0
+    );
+    time.tv_sec * 1_000_000_000 + time.tv_nsec
+}
+#[cfg(not(any(windows, target_os = "linux")))]
 pub fn now_ns() -> i64 {
     static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
     START

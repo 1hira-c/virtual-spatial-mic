@@ -253,7 +253,7 @@ async function flushAsync(turns = 6) {
   }
 }
 
-function createHarness({ withAudioContext = true, gameAudioError = null, audioFailures = {} } = {}) {
+function createHarness({ withAudioContext = true, gameAudioError = null, audioFailures = {}, videoConnection = { state: 'connected', width: 1920, height: 1080 } } = {}) {
   const html = fs.readFileSync(INDEX_HTML_PATH, 'utf8');
   const code = fs.readFileSync(APP_JS_PATH, 'utf8');
   const elements = buildDomFromHtml(html);
@@ -391,7 +391,7 @@ function createHarness({ withAudioContext = true, gameAudioError = null, audioFa
             enabled: true,
             follow_spout_recording: false,
             audio_offset_ms: 0,
-            connection: { state: 'connected', width: 1920, height: 1080 },
+            connection: videoConnection,
             status: { active: false, state: 'saved', error: '' },
             spout_recording: { state: 'input_waiting', error: '' },
           },
@@ -542,6 +542,14 @@ test('index.html configures crossorigin="anonymous" on #video-player for Web Aud
   const elements = buildDomFromHtml(html);
   const video = elements.get('video-player');
   assert.equal(video.getAttribute('crossorigin'), 'anonymous');
+});
+
+test('missing Proton bridge shows its setup action in the visible video status and preview', async () => {
+  const hint = 'VRChatと同じProton環境でSpout2PWが起動していません。起動オプションを確認してください';
+  const h = createHarness({ videoConnection: { state: 'bridge_missing', error: hint, hint } });
+  await h.flushAsync();
+  assert.equal(h.elements.get('video-state').textContent, 'Spout2PWの準備が必要です');
+  assert.equal(h.elements.get('video-preview-hint').textContent, hint);
 });
 
 test('both sources ON: native controls mute silences both tracks and unmute restores both', async () => {
