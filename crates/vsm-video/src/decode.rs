@@ -172,6 +172,8 @@ mod tests {
             file.write_all(&sample.to_le_bytes())?;
         }
         drop(file);
+        // The library opens the resolved session path.
+        let path = path.canonicalize()?;
         let mut decoder = Decoder::open(&path, true)?;
         assert!((decoder.duration() - 2.).abs() < 0.01);
         let Some(DecodedFrame::Audio { seconds, samples }) = decoder.next_frame()? else {

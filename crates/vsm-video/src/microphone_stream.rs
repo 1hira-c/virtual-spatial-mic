@@ -7,23 +7,13 @@ use windows::{
         Media::MediaFoundation::*,
         System::Com::*,
     },
-    core::{HRESULT, Interface, PCWSTR, Ref, Result, implement, w},
+    core::{HRESULT, Interface, Ref, Result, implement, w},
 };
 
-pub(super) fn reader(
-    path: PCWSTR,
-    view: MicrophoneView,
-    attributes: &IMFAttributes,
-) -> Result<IMFSourceReader> {
+pub(super) fn mask_tracks(file: &IMFByteStream, view: MicrophoneView) -> Result<IMFByteStream> {
     unsafe {
-        let file = MFCreateFile(
-            MF_ACCESSMODE_READ,
-            MF_OPENMODE_FAIL_IF_NOT_EXIST,
-            MF_FILEFLAGS_NONE,
-            path,
-        )?;
         let stream: IStream = MicrophoneStream {
-            file: Mutex::new(MFCreateStreamOnMFByteStream(&file)?),
+            file: Mutex::new(MFCreateStreamOnMFByteStream(file)?),
             view,
         }
         .into();
@@ -31,7 +21,7 @@ pub(super) fn reader(
         bytes
             .cast::<IMFAttributes>()?
             .SetString(&MF_BYTESTREAM_CONTENT_TYPE, w!("video/mp4"))?;
-        MFCreateSourceReaderFromByteStream(&bytes, attributes)
+        Ok(bytes)
     }
 }
 

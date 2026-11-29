@@ -1026,7 +1026,7 @@ mod tests {
                 vsm_core::session::inspect(&active.directory)?["has_game_audio"],
                 true
             );
-            check_video_and_microphone(&active.directory.join("video.mp4"))?;
+            check_video_and_microphone(&vsm_core::session::video_path(&active.directory)?)?;
             assert!(!active.staging.exists());
             Ok(())
         }

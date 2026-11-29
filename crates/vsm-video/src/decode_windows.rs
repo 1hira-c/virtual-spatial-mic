@@ -52,18 +52,26 @@ impl Decoder {
             MFCreateAttributes(&mut attributes, 2)?;
             let attributes = attributes.unwrap();
             attributes.SetUINT32(&MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING, 1)?;
-            let url = PCWSTR(wide_path.as_ptr());
+            // Session paths can have a verbatim prefix. Open the local file directly
+            // so the Media Foundation URL resolver does not interpret it as a host.
+            let file = MFCreateFile(
+                MF_ACCESSMODE_READ,
+                MF_OPENMODE_FAIL_IF_NOT_EXIST,
+                MF_FILEFLAGS_NONE,
+                PCWSTR(wide_path.as_ptr()),
+            )?;
             // Media Foundation can reorder audio streams and omit their labels.
             let view = if audio {
                 MicrophoneView::for_path(path)
             } else {
                 MicrophoneView::default()
             };
-            let reader = if view.hides_tracks() {
-                microphone_stream::reader(url, view, &attributes)?
+            let bytes = if view.hides_tracks() {
+                microphone_stream::mask_tracks(&file, view)?
             } else {
-                MFCreateSourceReaderFromURL(url, &attributes)?
+                file
             };
+            let reader = MFCreateSourceReaderFromByteStream(&bytes, &attributes)?;
             reader.SetStreamSelection(MF_SOURCE_READER_ALL_STREAMS.0 as u32, false)?;
             let stream = if audio {
                 MF_SOURCE_READER_FIRST_AUDIO_STREAM
