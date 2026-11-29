@@ -17,17 +17,19 @@ use std::{
 };
 
 pub fn defaults() -> Value {
-    json!({"schema_version":1,"endpoint_id":"","output_root":"","channel":0,"gain_db":-18.,"save_raw":true,"source_mode":"auto","mouth_offset_m":[0.,0.0064,-0.0736],"monitor_endpoint":""})
+    json!({"schema_version":1,"input_mode":"vrchat","endpoint_id":"","output_root":"","channel":0,"gain_db":-18.,"save_raw":true,"follow_vrchat_mute":true,"source_mode":"auto","mouth_offset_m":[0.,0.0064,-0.0736],"monitor_endpoint":""})
 }
 pub fn settings(value: &Value) -> Result<Value> {
     ensure!(value.is_object(), "Invalid settings object");
     let mut out = defaults();
     for key in [
+        "input_mode",
         "endpoint_id",
         "output_root",
         "channel",
         "gain_db",
         "save_raw",
+        "follow_vrchat_mute",
         "source_mode",
         "mouth_offset_m",
         "monitor_endpoint",
@@ -36,6 +38,16 @@ pub fn settings(value: &Value) -> Result<Value> {
             out[key] = v.clone();
         }
     }
+    // Preserve an existing explicit microphone selection when loading older settings.
+    if value.get("input_mode").is_none()
+        && value["endpoint_id"].as_str().is_some_and(|s| !s.is_empty())
+    {
+        out["input_mode"] = json!("manual");
+    }
+    ensure!(
+        matches!(out["input_mode"].as_str(), Some("vrchat" | "manual")),
+        "Invalid microphone selection mode"
+    );
     let gain = out["gain_db"].as_f64().context("Invalid gain")?;
     let channel = out["channel"].as_u64().context("Invalid input channel")?;
     ensure!(
@@ -51,6 +63,10 @@ pub fn settings(value: &Value) -> Result<Value> {
         ensure!(out[key].is_string(), "Invalid setting: {key}");
     }
     ensure!(out["save_raw"].is_boolean(), "Invalid raw-save setting");
+    ensure!(
+        out["follow_vrchat_mute"].is_boolean(),
+        "Invalid mute-follow setting"
+    );
     LivePose::new(
         serde_json::from_value(out["mouth_offset_m"].clone())?,
         out["source_mode"].as_str().unwrap(),
@@ -131,6 +147,18 @@ pub fn audio_path(root: &Path, original: bool) -> Result<PathBuf> {
     ensure!(p.is_file(), "再処理すると試聴できます");
     Ok(p)
 }
+pub fn game_audio_path(root: &Path) -> Result<PathBuf> {
+    let metadata = child(root, "video.json")?;
+    let metadata = load_json(&metadata)?;
+    ensure!(
+        metadata["status"] == "saved" && matches!(metadata["audio_tracks"].as_u64(), Some(2 | 3)),
+        "VRChat音声は保存されていません"
+    );
+    // Never let a manifest authorize an arbitrary external file.
+    let path = child(root, "vrchat-audio.m4a")?;
+    ensure!(path.is_file(), "VRChat音声は保存されていません");
+    Ok(path)
+}
 pub fn video_path(root: &Path) -> Result<PathBuf> {
     // Only authorize a file inside the selected take. Legacy OBS paths can point
     // outside it, so an untrusted manifest cannot expand the asset scope.
@@ -147,6 +175,15 @@ pub fn video_path(root: &Path) -> Result<PathBuf> {
 pub fn inspect(root: &Path) -> Result<Value> {
     let root = root.canonicalize()?;
     let m = manifest(&root)?;
+    // Older takes did not record MuteSelf and must remain reprocessable.
+    let mut recorded_config = m.get("config").cloned().unwrap_or(json!({}));
+    // Null historically becomes an object here; other non-objects must reach
+    // settings() unchanged so malformed takes return an error instead of panicking.
+    if (recorded_config.is_object() || recorded_config.is_null())
+        && recorded_config.get("follow_vrchat_mute").is_none()
+    {
+        recorded_config["follow_vrchat_mute"] = json!(false);
+    }
     let kind = m["kind"].as_str().unwrap_or("");
     let status = m["status"].as_str().unwrap_or("");
     let supported = [
@@ -170,7 +207,7 @@ pub fn inspect(root: &Path) -> Result<Value> {
         "原音と位置データから再処理できます"
     };
     Ok(
-        json!({"directory":root,"name":root.file_name().unwrap_or_default().to_string_lossy(),"kind":kind,"status":status,"can_reprocess":supported&&stopped&&raw&&logs,"raw_saved":raw,"config":settings(m.get("config").unwrap_or(&json!({})))?,"video_path":video_path(&root).map(|p|p.to_string_lossy().into_owned()).unwrap_or_default(),"message":message,"audio_path":audio_path(&root,false).map(|p|p.to_string_lossy().into_owned()).unwrap_or_default()}),
+        json!({"directory":root,"name":root.file_name().unwrap_or_default().to_string_lossy(),"kind":kind,"status":status,"can_reprocess":supported&&stopped&&raw&&logs,"raw_saved":raw,"has_game_audio":stopped&&game_audio_path(&root).is_ok(),"config":settings(&recorded_config)?,"video_path":video_path(&root).map(|p|p.to_string_lossy().into_owned()).unwrap_or_default(),"message":message,"audio_path":audio_path(&root,false).map(|p|p.to_string_lossy().into_owned()).unwrap_or_default()}),
     )
 }
 pub fn rename(root: &Path, name: &str) -> Result<PathBuf> {

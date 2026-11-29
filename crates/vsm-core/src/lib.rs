@@ -1,5 +1,6 @@
 pub mod dsp;
 pub mod math;
+pub mod mute;
 pub mod osc;
 pub mod pose;
 pub mod processor;

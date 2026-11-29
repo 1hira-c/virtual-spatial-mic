@@ -36,13 +36,15 @@ def add(archive, name, data):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--output', type=Path, required=True)
+    parser.add_argument('--product', default=rust_notices.PRODUCT)
+    parser.add_argument('--target', default=rust_notices.TARGET)
     args = parser.parse_args()
     if args.output.exists():
         raise RuntimeError('Source archive destination already exists.')
-    subprocess.run(['cargo', 'fetch', '--locked'], cwd=ROOT, check=True)
+    subprocess.run(['cargo', 'fetch', '--locked', '--target', args.target], cwd=ROOT, check=True)
     lock = tomllib.loads((ROOT / 'Cargo.lock').read_text(encoding='utf-8'))
     checksums = {(p['name'], p['version']): p.get('checksum') for p in lock['package']}
-    crates = [p for p in rust_notices.shipped_packages(rust_notices.metadata())
+    crates = [p for p in rust_notices.shipped_packages(rust_notices.metadata(target=args.target), args.product)
               if rust_notices.is_mpl(p['license'])]
     if not crates:
         raise RuntimeError('No MPL-covered crates found; update LICENSES.md instead of shipping an empty archive.')
@@ -64,11 +66,11 @@ def main():
         add(archive, 'SOURCES.json', json.dumps(rows, indent=2) + '\n')
         add(archive, 'README.txt',
             'Virtual Spatial Mic: MPL-2.0 covered sources\n\n'
-            'vsm.exe contains the crates listed in SOURCES.json, used without modification.\n'
+            f'{args.product} contains the crates listed in SOURCES.json, used without modification.\n'
             'Each crates/*.crate file is the original crates.io package (a gzip-compressed\n'
             'tar archive) with the SHA-256 recorded in Cargo.lock. The MPL-2.0 applies to\n'
             'these files only; it does not change the license of other VSM components.\n'
-            'VSM source code and build instructions: see SOURCE.txt next to vsm.exe.\n')
+            'VSM source code and build instructions: see SOURCE.txt next to the executable.\n')
     partial.rename(args.output)
     print('MPL sources:', args.output)
 

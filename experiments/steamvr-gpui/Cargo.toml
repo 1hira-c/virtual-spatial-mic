@@ -1,0 +1,29 @@
+[package]
+name = "vsm-steamvr-gpui-probe"
+version = "0.0.0"
+edition = "2024"
+license = "MIT"
+publish = false
+
+[workspace]
+
+[dependencies]
+anyhow = "1"
+image = { version = "0.25", default-features = false }
+
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+gpui = { path = "../../.deps/gpui-source/crates/gpui", default-features = false, features = ["vsm-overlay-probe"] }
+gpui_windows = { path = "../../.deps/gpui-source/crates/gpui_windows", default-features = false, features = ["vsm-overlay-probe"] }
+tauri = { version = "=2.11.5", features = ["custom-protocol"] }
+windows = { version = "0.62", features = ["Win32_Foundation", "Win32_Graphics_Direct3D11", "Win32_Graphics_Dxgi", "Win32_Graphics_Dxgi_Common", "Win32_System_LibraryLoader", "Win32_System_Diagnostics_ToolHelp", "Win32_System_ProcessStatus", "Win32_System_Threading"] }
+
+[build-dependencies]
+tauri-build = "=2.6.3"
+
+[profile.dev]
+debug = 0
+
+[profile.release]
+debug = 0
+strip = "debuginfo"

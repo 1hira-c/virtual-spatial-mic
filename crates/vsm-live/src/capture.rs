@@ -127,7 +127,18 @@ pub fn capture(
             accept,
         )
     }
-    #[cfg(not(windows))]
+    #[cfg(all(target_os = "linux", feature = "linux-native"))]
+    {
+        crate::pipewire::capture(
+            config["endpoint_id"].as_str().unwrap_or(""),
+            origin,
+            seconds,
+            cancel,
+            format,
+            accept,
+        )
+    }
+    #[cfg(not(any(windows, all(target_os = "linux", feature = "linux-native"))))]
     {
         let _ = (format, accept, origin, cancel);
         anyhow::bail!("このOSの録音バックエンドは未実装です")

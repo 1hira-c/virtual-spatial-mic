@@ -14,6 +14,8 @@ jobs:
     runs-on: windows-2022
     steps:
       - uses: actions/checkout@v4
+      - name: Check pinned OpenVR ABI
+        run: python -X warn_default_encoding -W error::EncodingWarning tools/check-openvr-abi.py
       - uses: actions/cache@v4
         with:
           path: |
@@ -28,16 +30,113 @@ jobs:
         run: |
           python tools/rust_notices.py docs/third-party
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          python tools/rust_notices.py docs/third-party/egui --product vsm-egui
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
           git diff --exit-code -- docs/third-party
+      - run: cargo build --locked --release -p vsm-egui
       - run: pwsh tools/build-product.ps1 -OutputDirectory out/product
       - uses: actions/upload-artifact@v4
         with:
           name: virtual-spatial-mic-windows-development
           path: out/product
           if-no-files-found: error
+      - name: Prepare sources for the egui test build
+        run: |
+          python tools/package_sources.py --product vsm-egui --output out/egui-mpl-sources.zip
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          @(
+            "Virtual Spatial Mic (egui) development build"
+            "Source: $env:GITHUB_SERVER_URL/$env:GITHUB_REPOSITORY/tree/$env:GITHUB_SHA"
+            "MPL-2.0 crate sources: ../../out/egui-mpl-sources.zip"
+          ) | Set-Content -Encoding utf8 -LiteralPath target/release/SOURCE.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: virtual-spatial-mic-windows-egui-check
+          path: |
+            target/release/vsm-egui.exe
+            target/release/SOURCE.txt
+            migration/check-egui.py
+            docs/windows-check.md
+            LICENSE
+            LICENSES.md
+            crates/vsm-ui/assets/OFL.txt
+            crates/vsm-ui/assets/README.md
+            docs/third-party/
+            docs/linux.md
+            out/egui-mpl-sources.zip
+          if-no-files-found: error
   linux-core:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
       - run: rustup show
-      - run: cargo test --locked --release -p vsm-core -p vsm-live
+      - run: cargo test --locked --release -p vsm-core -p vsm-live -p vsm-video
+  windows-release:
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python tools/build-windows-egui.py --output out/windows-release
+      - uses: actions/upload-artifact@v4
+        with:
+          name: virtual-spatial-mic-windows-x64
+          path: out/windows-release/
+          compression-level: 0
+          if-no-files-found: error
+  linux-native:
+    runs-on: ubuntu-24.04
+    env:
+      VSM_FFMPEG_PREFIX: /tmp/vsm-ffmpeg
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Linux audio, video and desktop development dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libpipewire-0.3-dev libspa-0.2-dev libegl1-mesa-dev libgles2-mesa-dev libdrm-dev libva-dev libopenh264-dev nasm ffmpeg libwebkit2gtk-4.1-dev libvulkan1 mesa-vulkan-drivers patchelf squashfs-tools
+      - name: Build isolated LGPL codec libraries (GPL and nonfree disabled)
+        run: python3 tools/build-linux-ffmpeg.py --prefix "$VSM_FFMPEG_PREFIX"
+      - run: rustup show
+      - run: cargo fmt --all -- --check
+      - run: cargo test --locked --release --workspace --features vsm-video/linux-native,vsm-live/linux-native
+      - run: cargo build --locked --release -p vsm-studio -p vsm-egui
+      - name: Draw shared VR panel without a headset
+        run: cargo test --locked --release -p vsm-vr --features vsm-app/linux-native offscreen_vulkan_draws_shared_japanese_controls -- --ignored
+      - name: Package the Linux AppImage and corresponding sources
+        run: python3 tools/build-appimage.py --output out/linux-release
+      - name: Verify the Linux release files
+        working-directory: out/linux-release
+        run: sha256sum -c SHA256SUMS
+      - uses: actions/upload-artifact@v4
+        with:
+          name: virtual-spatial-mic-linux-x86_64
+          path: out/linux-release/
+          compression-level: 0
+          if-no-files-found: error
+  release-candidate:
+    needs: [windows, windows-release, linux-core, linux-native]
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: virtual-spatial-mic-linux-x86_64
+          path: linux
+      - uses: actions/download-artifact@v4
+        with:
+          name: virtual-spatial-mic-windows-x64
+          path: windows
+      - name: Collect the verified release files
+        run: |
+          (cd linux && sha256sum -c SHA256SUMS)
+          (cd windows && sha256sum -c SHA256SUMS)
+          mkdir release
+          mv linux/*.AppImage linux/*.zip windows/*.zip release/
+          cat linux/SHA256SUMS windows/SHA256SUMS > release/SHA256SUMS
+          (cd release && sha256sum -c SHA256SUMS)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: virtual-spatial-mic-release-candidate
+          path: release/
+          compression-level: 0
+          if-no-files-found: error

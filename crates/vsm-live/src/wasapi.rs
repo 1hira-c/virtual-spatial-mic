@@ -20,11 +20,11 @@ use windows::{
     core::{GUID, HSTRING, Interface, PWSTR},
 };
 
-struct Com {
+pub(crate) struct Com {
     initialized: bool,
 }
 impl Com {
-    fn new() -> Result<Self> {
+    pub(crate) fn new() -> Result<Self> {
         let hr = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
         if hr != RPC_E_CHANGED_MODE {
             hr.ok()?;
@@ -74,7 +74,7 @@ fn allocated_string(p: PWSTR) -> Result<String> {
 fn id(device: &IMMDevice) -> Result<String> {
     allocated_string(unsafe { device.GetId()? })
 }
-fn enum_devices() -> Result<IMMDeviceEnumerator> {
+pub(crate) fn enum_devices() -> Result<IMMDeviceEnumerator> {
     Ok(unsafe { CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)? })
 }
 fn format(mix: &Mix) -> Result<Value> {
@@ -108,6 +108,11 @@ fn supported(fmt: &Value, output: bool) -> bool {
             fmt["channels"] == 1 || fmt["channels"] == 2
         }
 }
+/// Detect the microphone actually selected by the running VRChat. Does not record.
+pub fn vrchat_microphone() -> Result<Value> {
+    crate::vrchat_audio::microphone()
+}
+
 pub fn devices() -> Result<Value> {
     let _com = Com::new()?;
     let enumerator = enum_devices()?;
@@ -322,7 +327,16 @@ pub struct Output {
     _com: Com,
 }
 impl Output {
+    pub fn open_default() -> Result<Self> {
+        let _com = Com::new()?;
+        let enumerator = enum_devices()?;
+        let device = unsafe { enumerator.GetDefaultAudioEndpoint(eRender, eConsole)? };
+        Self::open_mode(&id(&device)?, true)
+    }
     pub fn open(endpoint: &str) -> Result<Self> {
+        Self::open_mode(endpoint, false)
+    }
+    fn open_mode(endpoint: &str, convert: bool) -> Result<Self> {
         let com = Com::new()?;
         ensure!(!endpoint.is_empty(), "出力先を選んでください");
         let enumerator = enum_devices()?;
@@ -335,19 +349,32 @@ impl Output {
         let client: IAudioClient = unsafe { device.Activate(CLSCTX_ALL, None)? };
         let mix = Mix(unsafe { client.GetMixFormat()? });
         ensure!(
-            supported(&format(&mix)?, true),
+            convert || supported(&format(&mix)?, true),
             "出力先を共有48 kHz・float32ステレオに設定してください"
         );
+        let playback = WAVEFORMATEX {
+            wFormatTag: 3,
+            nChannels: 2,
+            nSamplesPerSec: 48000,
+            nAvgBytesPerSec: 48000 * 8,
+            nBlockAlign: 8,
+            wBitsPerSample: 32,
+            cbSize: 0,
+        };
+        let format = if convert {
+            &playback as *const WAVEFORMATEX
+        } else {
+            mix.0
+        };
+        let flags = AUDCLNT_STREAMFLAGS_EVENTCALLBACK
+            | if convert {
+                AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY
+            } else {
+                0
+            };
         let event = Event::new()?;
         unsafe {
-            client.Initialize(
-                AUDCLNT_SHAREMODE_SHARED,
-                AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
-                400000,
-                0,
-                mix.0,
-                None,
-            )?;
+            client.Initialize(AUDCLNT_SHAREMODE_SHARED, flags, 400000, 0, format, None)?;
             client.SetEventHandle(event.0)?;
         }
         let capacity = unsafe { client.GetBufferSize()? };

@@ -53,7 +53,7 @@
         </svg>
         <h2 id="live-title">音声収録</h2>
       </div>
-      <div class="status-group" style="display: flex; gap: 8px; align-items: center;">
+      <div class="status-group">
         <span class="status-pill" id="runtime" hidden>
           <span class="status-dot"></span>
           <span class="label"></span>
@@ -106,7 +106,7 @@
       </div>
       <div id="video-options" hidden>
 
-        <p class="hint video-audio-hint">音声は処理済みマイクのみ（ワールド・システム音は含みません）。</p>
+        <p class="hint video-audio-hint">音声：マイクとVRChatを別トラックで保存</p>
         <div id="video-preview-settings">
           <div class="video-preview-box">
             <canvas id="video-preview" width="960" height="540" role="img" aria-label="VRChatカメラ映像" hidden></canvas>
@@ -126,6 +126,10 @@
         </svg>
         <span class="label">入力を有効にする</span>
       </button>
+      <label id="follow-spout-control" class="check" hidden>
+        <input type="checkbox" id="follow-spout-recording" title="入力が有効でSpout出力がONなら、すぐに録画を開始します">
+        Spout出力に合わせて録画
+      </label>
       <button id="record-toggle" class="btn-record" disabled>
         <span class="rec-led"></span>
         <span class="label">録音を開始</span>
@@ -181,7 +185,7 @@
           マイク入力
         </span>
         <select id="microphone">
-          <option value="">マイクを選んでください</option>
+          <option value="__vsm_vrchat_auto">自動（VRChatと同じ）</option>
         </select>
       </label>
 
@@ -205,6 +209,9 @@
 
 
     </div>
+      <div class="save-line">
+        <label class="check"><input type="checkbox" id="follow-vrchat-mute" checked>VRChatのミュートに連動</label>
+      </div>
       <div class="settings-monitor">
         <label for="monitor-device" class="field-label">
         <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
@@ -287,7 +294,7 @@
         接続・テレメトリ診断
       </summary>
       <div id="connection" class="connection-box">未接続</div>
-      <p class="hint" style="margin-top: 8px;">カメラ位置は最後に受信した値を維持します。入力待機中の生データはメモリ内に保持し、録音開始時に直前の分も保存します。</p>
+      <p class="hint recording-note">カメラ位置は最後に受信した値を維持します。入力待機中の生データはメモリ内に保持し、録音開始時に直前の分も保存します。</p>
     </details>
   </section>
 
@@ -371,7 +378,13 @@
 
         <p id="playing" class="hint"></p>
         <audio id="player" controls preload="metadata"></audio>
-        <video id="video-player" controls playsinline preload="metadata" hidden></video>
+        <video id="video-player" controls playsinline preload="metadata" crossorigin="anonymous" hidden></video>
+        <div id="video-audio-controls" class="video-audio-controls" role="group" aria-label="動画の音声" hidden>
+          <label class="check"><input id="video-mic-audio" type="checkbox" checked>マイク</label>
+          <label class="check"><input id="video-game-audio" type="checkbox" checked aria-describedby="game-audio-state">VRChat音声</label>
+          <span id="game-audio-state" class="hint" role="status" hidden></span>
+        </div>
+        <audio id="game-audio-player" preload="metadata" hidden></audio>
 
         <details class="recording-settings" id="reprocess-settings">
           <summary>

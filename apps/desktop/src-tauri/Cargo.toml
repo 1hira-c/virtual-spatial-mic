@@ -10,6 +10,7 @@ name = "vsm"
 path = "src/main.rs"
 
 [dependencies]
+vsm-app = { path = "../../../crates/vsm-app" }
 vsm-core = { path = "../../../crates/vsm-core" }
 vsm-live = { path = "../../../crates/vsm-live" }
 vsm-video = { path = "../../../crates/vsm-video" }
@@ -28,3 +29,8 @@ tauri-build = { version = "2", features = [] }
 [features]
 default = ["custom-protocol"]
 custom-protocol = ["tauri/custom-protocol"]
+
+[target.'cfg(target_os = "linux")'.dependencies]
+vsm-app = { path = "../../../crates/vsm-app", features = ["linux-native"] }
+vsm-video = { path = "../../../crates/vsm-video", features = ["linux-native"] }
+vsm-live = { path = "../../../crates/vsm-live", features = ["linux-native"] }

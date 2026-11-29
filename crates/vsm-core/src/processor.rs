@@ -1,10 +1,10 @@
 use crate::{
     dsp::{Binaural, Level},
-    osc::{Message, decode_osc, live_types},
+    mute::VoiceMute,
+    osc::{Message, event_messages},
     pose::LivePose,
 };
 use anyhow::{Context, Result, ensure};
-use base64::{Engine, engine::general_purpose::STANDARD};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 
@@ -26,6 +26,7 @@ pub struct ProcessedBlock {
 }
 pub struct Processor {
     pose: LivePose,
+    voice_mute: VoiceMute,
     dsp: Binaural,
     level: Level,
     events: BTreeMap<(i64, u64), Value>,
@@ -51,6 +52,7 @@ pub struct Processor {
     previous_model: String,
     out_frames: u64,
     muted: u64,
+    vrchat_muted: u64,
     late: u64,
     discontinuities: u64,
     discarded: u64,
@@ -85,6 +87,10 @@ impl Processor {
                     .unwrap_or("auto"),
             )?,
             dsp,
+            voice_mute: VoiceMute::new(match config.get("follow_vrchat_mute") {
+                None => false,
+                Some(value) => value.as_bool().context("Invalid VRChat mute setting")?,
+            }),
             level: Level::default(),
             events: BTreeMap::new(),
             sequence: 0,
@@ -109,63 +115,17 @@ impl Processor {
             previous_model: String::new(),
             out_frames: 0,
             muted: 0,
+            vrchat_muted: 0,
             late: 0,
             discontinuities: 0,
             discarded: 0,
             source_frames: BTreeMap::new(),
         })
     }
-    fn messages(row: &Value) -> Result<Vec<Message>> {
-        match row.get("kind").and_then(Value::as_str).unwrap_or("") {
-            "udp" => decode_osc(
-                &STANDARD.decode(
-                    row["datagram_base64"]
-                        .as_str()
-                        .context("Missing OSC datagram")?,
-                )?,
-            ),
-            "snapshot" => {
-                let body: Value =
-                    serde_json::from_str(row["body"].as_str().context("Missing HTTP body")?)?;
-                let address = row["address"]
-                    .as_str()
-                    .context("Missing snapshot address")?;
-                let types = live_types();
-                let kind = types.get(address).context("Unknown OSC address")?;
-                ensure!(
-                    body["FULL_PATH"].as_str() == Some(address)
-                        && body["TYPE"].as_str() == Some(kind)
-                        && body["ACCESS"].as_u64().unwrap_or(0) & 1 != 0,
-                    "Invalid OSCQuery response"
-                );
-                let values = body["VALUE"]
-                    .as_array()
-                    .context("Missing OSCQuery values")?;
-                ensure!(values.len() == 1, "Invalid scalar response");
-                let tag = if kind == "T" {
-                    if values[0].as_bool().context("Invalid boolean")? {
-                        ",T"
-                    } else {
-                        ",F"
-                    }
-                    .to_owned()
-                } else {
-                    ensure!(
-                        values[0].as_f64().is_some_and(f64::is_finite),
-                        "Invalid scalar"
-                    );
-                    format!(",{kind}")
-                };
-                Ok(vec![Message {
-                    address: address.into(),
-                    typetag: tag,
-                    values: values.clone(),
-                }])
-            }
-            _ => anyhow::bail!("Not a pose event"),
-        }
-    }
     pub fn event(&mut self, mut row: Value) -> Result<()> {
+        if row["kind"] == "mute_state_unknown" {
+            return self.voice_mute.event(&row);
+        }
         ensure!(self.events.len() < 200_000, "OSC timeline exceeded bounds");
         let at = row["receive_time_ns"]
             .as_i64()
@@ -177,9 +137,15 @@ impl Processor {
                 "Invalid gain"
             );
         } else {
-            let Ok(messages) = Self::messages(&row) else {
-                return Ok(());
+            let Ok(messages) = event_messages(&row) else {
+                return self.voice_mute.event(&row);
             };
+            self.voice_mute.feed(
+                &messages,
+                at,
+                row["kind"] == "snapshot",
+                row["request_start_ns"].as_i64().unwrap_or(0),
+            )?;
             row["messages"] = serde_json::to_value(messages)?;
         }
         self.events
@@ -217,19 +183,51 @@ impl Processor {
         let delta = ((first as i128 - self.packet_frame as i128) * 1_000_000_000 / 48000) as i64;
         let at = (self.packet_time + delta).max(self.last_source + 1);
         let mut p = self.position(at)?;
+        let mut mask = self.voice_mute.frame_mask(at, valid);
+        let vrchat_muted_frames = mask.iter().filter(|&&muted| muted).count();
+        self.vrchat_muted += vrchat_muted_frames as u64;
+        mask.resize(256, true);
+        for (sample, &muted) in self.mono.iter_mut().zip(&mask) {
+            if muted {
+                *sample = 0.;
+            }
+        }
         let mut stereo = vec![0.; 512];
         let mut ready = p.valid && self.mono.iter().all(|v| v.is_finite());
         if ready {
             if !self.was_valid || self.previous_model != p.source_model {
                 self.dsp.reset();
             }
-            if self
-                .dsp
-                .process(&self.mono, &mut stereo, p.relative_m)
-                .is_err()
-            {
-                ready = false;
-                p.reason = "音声処理が入力を拒否しました".into();
+            // Each unmuted run uses a zero-padded block at its original sample
+            // coordinates. Reset at every muted gap, so neither earlier input
+            // nor FIR tails can emerge after a short mute within one block.
+            let mut first = 0;
+            while first < valid {
+                if mask[first] {
+                    self.dsp.reset();
+                    while first < valid && mask[first] {
+                        first += 1;
+                    }
+                    continue;
+                }
+                let mut end = first + 1;
+                while end < valid && !mask[end] {
+                    end += 1;
+                }
+                let mut mono = [0.; 256];
+                mono[first..end].copy_from_slice(&self.mono[first..end]);
+                let mut rendered = [0.; 512];
+                if self
+                    .dsp
+                    .process(&mono, &mut rendered, p.relative_m)
+                    .is_err()
+                {
+                    ready = false;
+                    p.reason = "音声処理が入力を拒否しました".into();
+                    break;
+                }
+                stereo[first * 2..end * 2].copy_from_slice(&rendered[first * 2..end * 2]);
+                first = end;
             }
         }
         if !ready {
@@ -246,6 +244,11 @@ impl Processor {
         let gain_from = self.applied_gain;
         self.level.apply_ramp(&mut stereo, gain_from, self.gain)?;
         self.applied_gain = self.gain;
+        for (pair, &muted) in stereo.chunks_exact_mut(2).zip(&mask) {
+            if muted {
+                pair.fill(0.);
+            }
+        }
         let timestamp = self.origin + at + 300_000_000;
         let late = self
             .clock
@@ -256,6 +259,8 @@ impl Processor {
         }
         let pose = json!({"input_file_frame":first,"output_file_frame":self.out_frames,"valid_frames":valid,"source_time_ns":at,"obs_timestamp_ns":timestamp,"valid":ready,"reason":p.reason,"source_model":p.source_model,"late_delivery":late,"relative_m":if ready{json!(p.relative_m)}else{Value::Null},"mouth_m":if ready{json!(p.mouth_m)}else{Value::Null},"camera_m":if p.valid{json!(p.camera.position)}else{Value::Null},"orientation":p.orientation,"details":p.details});
         let mut pose = pose;
+        pose["vrchat_muted_frames"] = json!(vrchat_muted_frames);
+        pose["vrchat_mute"] = self.voice_mute.status();
         pose["gain_db"] = json!(20. * self.gain.log10());
         pose["gain_from_linear"] = json!(gain_from);
         self.out_frames += valid as u64;
@@ -340,7 +345,7 @@ impl Processor {
         Ok(Vec::new())
     }
     pub fn statistics(&self) -> Value {
-        json!({"output_frames":self.out_frames,"muted_frames":self.muted,"late_blocks":self.late,"discontinuities":self.discontinuities,"discarded_partial_or_bad_timestamp_frames":self.discarded,"limited_frames":self.level.limited_frames,"source_model_frames":self.source_frames})
+        json!({"output_frames":self.out_frames,"muted_frames":self.muted,"vrchat_muted_frames":self.vrchat_muted,"late_blocks":self.late,"discontinuities":self.discontinuities,"discarded_partial_or_bad_timestamp_frames":self.discarded,"limited_frames":self.level.limited_frames,"source_model_frames":self.source_frames})
     }
     pub fn checkpoint(&self) -> Value {
         let pending: Vec<Value> = self
@@ -348,7 +353,7 @@ impl Processor {
             .iter()
             .map(|(key, row)| json!({"effective_time_ns":key.0,"event":row}))
             .collect();
-        json!({"kind":"derived_processor_checkpoint","pose":self.pose.checkpoint(),"pending_events":pending,"last_source_time_ns":self.last_source,"engine_output_frames":self.out_frames,"dsp_state_serialized":false,"gain_db":20.*self.gain.log10(),"applied_gain":self.applied_gain})
+        json!({"kind":"derived_processor_checkpoint","pose":self.pose.checkpoint(),"voice_mute":self.voice_mute.checkpoint(),"pending_events":pending,"last_source_time_ns":self.last_source,"engine_output_frames":self.out_frames,"dsp_state_serialized":false,"gain_db":20.*self.gain.log10(),"applied_gain":self.applied_gain})
     }
     /// An explicit reprocessing level replaces the recorded gain timeline.
     pub fn override_gain(&mut self, db: f64) -> Result<()> {
@@ -367,6 +372,9 @@ impl Processor {
             "Invalid processor checkpoint"
         );
         self.pose.restore(&state["pose"])?;
+        if let Some(mute) = state.get("voice_mute") {
+            self.voice_mute.restore(mute)?;
+        }
         if !self.gain_override {
             if let Some(db) = state["gain_db"].as_f64() {
                 ensure!(
@@ -409,6 +417,8 @@ impl Processor {
                             .context("Invalid evaluation time")?;
                         if at > self.last_source {
                             self.position(at)?;
+                            // Ring bootstrap evaluations are emitted 256-frame blocks.
+                            self.voice_mute.frame_mask(at, 256);
                         }
                     }
                     _ => anyhow::bail!("Unknown bootstrap step"),

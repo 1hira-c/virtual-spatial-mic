@@ -1,9 +1,9 @@
 [workspace]
 resolver = "2"
-members = ["crates/vsm-core", "crates/vsm-live", "crates/vsm-video", "apps/desktop/src-tauri"]
+members = ["crates/vsm-core", "crates/vsm-live", "crates/vsm-video", "apps/desktop/src-tauri", "crates/vsm-app", "crates/vsm-ui", "crates/vsm-vr", "apps/egui"]
 
 [workspace.package]
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
 license = "MIT"
 publish = false
@@ -26,4 +26,21 @@ opt-level = 3
 [profile.dev.package.realfft]
 opt-level = 3
 [profile.dev.package.rustfft]
+opt-level = 3
+
+# Preview conversion and colour uploads run for every new camera frame. Keep
+# development overlays responsive as well as the release build.
+[profile.dev.package.vsm-ui]
+opt-level = 2
+[profile.dev.package.vsm-vr]
+opt-level = 2
+[profile.dev.package.egui]
+opt-level = 3
+[profile.dev.package.epaint]
+opt-level = 3
+[profile.dev.package.ecolor]
+opt-level = 3
+[profile.dev.package.emath]
+opt-level = 3
+[profile.dev.package.egui-ash-renderer]
 opt-level = 3

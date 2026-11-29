@@ -24,6 +24,8 @@ struct State {
     config: Config,
     status: Value,
     frame: Option<VideoFrame>,
+    senders: Option<Vec<String>>,
+    checked_ns: i64,
 }
 
 /// VRChat's sender format seen in actual recordings is VRCSender1, VRCSender2…
@@ -58,6 +60,8 @@ impl AutoPreview {
             },
             status: json!({"active":false,"state":if enabled{"waiting"}else{"disabled"},"sender_name":"","error":""}),
             frame: None,
+            senders: None,
+            checked_ns: 0,
         }));
         let cancel = Arc::new(AtomicBool::new(false));
         let suspended = Arc::new(AtomicBool::new(false));
@@ -80,6 +84,8 @@ impl AutoPreview {
             generation: state.config.generation + 1,
         };
         state.frame = None;
+        state.senders = None;
+        state.checked_ns = 0;
         state.status = json!({"active":false,"state":if enabled{"waiting"}else{"disabled"},"sender_name":"","error":""});
     }
     pub fn suspend(&self, value: bool) {
@@ -93,8 +99,29 @@ impl AutoPreview {
             state.status = json!({"active":false,"state":"recording","sender_name":"","error":""});
         }
     }
+    /// Resume discovery only after the recording receiver has been released.
+    /// The saving worker owns this callback, not the desktop Studio mutex.
+    pub fn resume_after_recording(&self) -> impl FnOnce() + Send + 'static + use<> {
+        let suspended = self.suspended.clone();
+        move || suspended.store(false, Ordering::Relaxed)
+    }
     pub fn status(&self) -> Value {
         self.state.lock().unwrap().status.clone()
+    }
+    /// Sender registration is independent of frame updates and remains observed
+    /// while the GPU preview is suspended for recording.
+    pub fn sender_present(&self, name: &str) -> Option<bool> {
+        let state = self.state.lock().unwrap();
+        if !state.config.enabled || vsm_live::clock::now_ns() - state.checked_ns > 300_000_000 {
+            return None;
+        }
+        state.senders.as_ref().map(|names| {
+            if name.is_empty() {
+                !names.is_empty()
+            } else {
+                names.iter().any(|s| s == name)
+            }
+        })
     }
     pub fn frame(&self) -> Option<VideoFrame> {
         self.state.lock().unwrap().frame.clone()
@@ -120,6 +147,7 @@ fn run(state: Arc<Mutex<State>>, cancel: Arc<AtomicBool>, suspended: Arc<AtomicB
     let mut current_name = String::new();
     let mut config = None;
     let mut retry = Instant::now();
+    let mut inventory_at = Instant::now();
     while !cancel.load(Ordering::Relaxed) {
         let next = state.lock().unwrap().config.clone();
         if config.as_ref() != Some(&next) {
@@ -127,6 +155,25 @@ fn run(state: Arc<Mutex<State>>, cancel: Arc<AtomicBool>, suspended: Arc<AtomicB
             current_name.clear();
             config = Some(next.clone());
             retry = Instant::now();
+        }
+        if next.enabled && Instant::now() >= inventory_at {
+            inventory_at = Instant::now() + Duration::from_millis(100);
+            let senders = if next.synthetic {
+                Some(vec![SYNTHETIC_SOURCE.to_owned()])
+            } else {
+                vsm_video::list_senders().ok().map(|senders| {
+                    senders
+                        .into_iter()
+                        .filter(|sender| is_vrchat(&sender.name))
+                        .map(|sender| sender.name)
+                        .collect()
+                })
+            };
+            let mut observed = state.lock().unwrap();
+            if observed.config == next {
+                observed.senders = senders;
+                observed.checked_ns = vsm_live::clock::now_ns();
+            }
         }
         if !next.enabled || suspended.load(Ordering::Relaxed) {
             current.take();
@@ -185,17 +232,16 @@ fn run(state: Arc<Mutex<State>>, cancel: Arc<AtomicBool>, suspended: Arc<AtomicB
                         json!({"active":false,"state":"waiting","sender_name":"","error":error.to_string()}),
                         None,
                     );
-                    None
+                    continue;
                 }
             }
         };
         let Some((name, source)) = candidate else {
-            publish(
-                &state,
-                &next,
-                json!({"active":false,"state":"waiting","sender_name":"","error":"VRChatのSpout映像を待っています"}),
-                None,
-            );
+            #[cfg(target_os = "linux")]
+            let waiting = crate::linux_spout::waiting_status();
+            #[cfg(not(target_os = "linux"))]
+            let waiting = json!({"active":false,"state":"waiting","sender_name":"","error":"VRChatのSpout映像を待っています"});
+            publish(&state, &next, waiting, None);
             continue;
         };
         publish(
@@ -271,7 +317,7 @@ mod tests {
             "VRCSender2"
         );
     }
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     #[test]
     fn synthetic_auto_preview_reconnects_and_rejects_stale_generations() {
         fn frame(preview: &AutoPreview) -> VideoFrame {
@@ -286,10 +332,14 @@ mod tests {
         }
         let preview = AutoPreview::new(false, true).unwrap();
         assert!(preview.frame().is_none());
+        assert_eq!(preview.sender_present(SYNTHETIC_SOURCE), None);
         preview.configure(true, true);
         let first = frame(&preview);
         assert_eq!(preview.status()["sender_name"], SYNTHETIC_SOURCE);
+        assert_eq!(preview.sender_present(SYNTHETIC_SOURCE), Some(true));
+        assert_eq!(preview.sender_present("unrelated"), Some(false));
         preview.configure(false, true);
+        assert_eq!(preview.sender_present(SYNTHETIC_SOURCE), None);
         assert!(preview.frame().is_none());
         thread::sleep(Duration::from_millis(80));
         assert_eq!(preview.status()["state"], "disabled");
@@ -300,6 +350,7 @@ mod tests {
         thread::sleep(Duration::from_millis(80));
         assert!(preview.frame().is_none());
         assert_eq!(preview.status()["state"], "recording");
+        assert_eq!(preview.sender_present(SYNTHETIC_SOURCE), Some(true));
         preview.suspend(false);
         assert!(frame(&preview).qpc_ns > first.qpc_ns);
     }

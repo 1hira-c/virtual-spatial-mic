@@ -1,0 +1,27 @@
+{
+  "revision": "0924064316de3effbcd1acf1e309182a2deb1c05",
+  "header_sha256": "3d32d8eb5bcbe2e250610123aee8142c68f0e7d4da823f87513b6a2a333078d7",
+  "tables": {
+    "IVROverlay": {
+      "version": "IVROverlay_028", "count": 82,
+      "functions": {
+        "CreateDashboardOverlay": ["CREATE_DASHBOARD_OVERLAY", 67],
+        "DestroyOverlay": ["DESTROY_OVERLAY", 3],
+        "SetOverlayFlag": ["SET_OVERLAY_FLAG", 11],
+        "SetOverlayWidthInMeters": ["SET_OVERLAY_WIDTH_IN_METERS", 22],
+        "IsOverlayVisible": ["IS_OVERLAY_VISIBLE", 45],
+        "PollNextOverlayEvent": ["POLL_NEXT_OVERLAY_EVENT", 48],
+        "SetOverlayInputMethod": ["SET_OVERLAY_INPUT_METHOD", 50],
+        "SetOverlayMouseScale": ["SET_OVERLAY_MOUSE_SCALE", 52],
+        "SetOverlayTexture": ["SET_OVERLAY_TEXTURE", 60],
+        "SetOverlayRaw": ["SET_OVERLAY_RAW", 62],
+        "ShowDashboard": ["SHOW_DASHBOARD", 72]
+      }
+    },
+    "IVRSystem": { "version": "IVRSystem_026", "count": 51, "functions": { "GetOutputDevice": ["GET_OUTPUT_DEVICE", 9] } },
+    "IVRCompositor": { "version": "IVRCompositor_029", "count": 53, "functions": {
+      "GetVulkanInstanceExtensionsRequired": ["GET_VULKAN_INSTANCE_EXTENSIONS_REQUIRED", 41],
+      "GetVulkanDeviceExtensionsRequired": ["GET_VULKAN_DEVICE_EXTENSIONS_REQUIRED", 42]
+    } }
+  }
+}

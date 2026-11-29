@@ -1,6 +1,8 @@
 # vsm-video
 
-Windows標準のMedia FoundationでSpout2映像とVSM処理済み音声をH.264/AACのMP4へ保存するクレートです。OBS、FFmpeg、Spout SDKバイナリは製品実行時に使用しません。
+Spout2映像とVSM処理済み音声をH.264/AACのMP4へ保存します。Windowsは標準のMedia Foundationを使います。Linuxは`linux-native` featureでSpout2PWのPipeWire映像を受信し、GPLを無効にした専用LGPL FFmpegに動的リンクします。H.264はVA-API / NVENCを優先し、GPUが使えない場合はOpenH264へ切り替えます。独自部分はMITです。依存関係・Proton起動方法・ライセンスは[Linux手順](../../docs/linux.md)を参照してください。OBSは不要です。
+
+Linuxの`SenderInfo`の幅・高さは接続前は0です。実際の寸法は`Preview::status()`から取得します。`qpc_ns`という既存フィールド名は維持し、Linuxでは音声と共通の`CLOCK_MONOTONIC`ナノ秒を格納します。送信元名が複数prefixで重複する場合は接続を拒否します。
 
 ## 呼び出し側
 

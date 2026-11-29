@@ -322,6 +322,9 @@ impl Receiver {
             rgba,
         })
     }
+    pub(crate) fn encoding_device(&self) -> ID3D11Device {
+        self._device.clone()
+    }
     pub fn dimensions(&self) -> (u32, u32) {
         (self.width, self.height)
     }

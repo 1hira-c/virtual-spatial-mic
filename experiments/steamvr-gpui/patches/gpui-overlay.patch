@@ -1,0 +1,77 @@
+--- a/crates/gpui/Cargo.toml
++++ b/crates/gpui/Cargo.toml
+@@ -18,6 +18,7 @@
+ workspace = true
+ 
+ [features]
++vsm-overlay-probe = []
+ default = ["font-kit", "wayland", "x11", "windows-manifest"]
+ test-support = [
+     "collections/test-support",
+--- a/crates/gpui/src/window.rs
++++ b/crates/gpui/src/window.rs
+@@ -3618,6 +3618,15 @@
+         self.invalidator.replace_views(views);
+     }
+ 
++    /// Render and present one frame for the development-only external texture sink.
++    #[cfg(feature = "vsm-overlay-probe")]
++    pub fn present_overlay_frame(&mut self, cx: &mut App) {
++        self.refresh();
++        let clear = self.draw(cx);
++        self.present();
++        clear.clear(cx);
++    }
++
+     #[profiling::function]
+     fn present(&mut self) {
+         #[cfg(feature = "profiler")]
+--- a/crates/gpui_windows/Cargo.toml
++++ b/crates/gpui_windows/Cargo.toml
+@@ -13,6 +13,7 @@
+ doctest = false
+ 
+ [features]
++vsm-overlay-probe = ["gpui/vsm-overlay-probe"]
+ default = ["gpui/default"]
+ test-support = ["gpui/test-support"]
+ screen-capture = ["gpui/screen-capture", "scap"]
+--- a/crates/gpui_windows/src/gpui_windows.rs
++++ b/crates/gpui_windows/src/gpui_windows.rs
+@@ -1,4 +1,7 @@
+ #![cfg(target_os = "windows")]
++
++#[cfg(feature = "vsm-overlay-probe")]
++pub mod overlay_probe;
+ 
+ mod clipboard;
+ mod destination_list;
+--- a/crates/gpui_windows/src/directx_renderer.rs
++++ b/crates/gpui_windows/src/directx_renderer.rs
+@@ -338,6 +338,12 @@
+             return Ok(());
+         }
+         self.render(scene, background_appearance)?;
++        #[cfg(feature = "vsm-overlay-probe")]
++        if crate::overlay_probe::has_sink() {
++            let devices = self.devices.as_ref().context("GPU unavailable")?;
++            let target = self.resources.as_ref().and_then(|r| r.render_target.as_ref()).context("Render target unavailable")?;
++            return crate::overlay_probe::submit(&devices.device, &devices.device_context, target);
++        }
+         self.present()
+     }
+ 
+--- /dev/null
++++ b/crates/gpui_windows/src/overlay_probe.rs
+@@ -0,0 +1,11 @@
++//! Development-only hook. Texture ownership never crosses UI threads.
++use std::cell::RefCell;
++use anyhow::Result;
++use windows::Win32::Graphics::Direct3D11::{ID3D11Device, ID3D11DeviceContext, ID3D11Texture2D};
++pub type Sink = Box<dyn FnMut(&ID3D11Device, &ID3D11DeviceContext, &ID3D11Texture2D) -> Result<()>>;
++thread_local! { static SINK: RefCell<Option<Sink>> = RefCell::new(None); }
++pub fn set_sink(sink: Option<Sink>) { SINK.with(|slot| *slot.borrow_mut() = sink); }
++pub(crate) fn has_sink() -> bool { SINK.with(|slot| slot.borrow().is_some()) }
++pub(crate) fn submit(device: &ID3D11Device, context: &ID3D11DeviceContext, texture: &ID3D11Texture2D) -> Result<()> {
++    SINK.with(|slot| match slot.borrow_mut().as_mut() { Some(sink) => sink(device, context, texture), None => Ok(()) })
++}

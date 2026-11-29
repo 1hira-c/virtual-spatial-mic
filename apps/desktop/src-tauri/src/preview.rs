@@ -1,5 +1,4 @@
 //! Binary latest-frame protocol. No TCP listener, no JSON/base64 image copies.
-use crate::{Shared, video};
 use serde_json::{Value, json};
 use std::{
     collections::VecDeque,
@@ -12,6 +11,7 @@ use tauri::{
     AppHandle, Manager,
     http::{Request, Response, StatusCode},
 };
+use vsm_app::{AppCore, preview_bitmap};
 
 struct Cached {
     id: i64,
@@ -132,12 +132,9 @@ pub fn serve(app: &AppHandle, request: Request<Vec<u8>>) -> Response<Vec<u8>> {
     if request.headers().contains_key("Origin") && origin(&request).is_none() {
         return response(&request, StatusCode::FORBIDDEN, Vec::new(), None);
     }
-    let frame = app.try_state::<Shared>().and_then(|studio| {
-        studio
-            .try_lock()
-            .ok()
-            .and_then(|studio| studio.video.preview_frame())
-    });
+    let frame = app
+        .try_state::<AppCore>()
+        .and_then(|core| core.preview_frame());
     let Some(frame) = frame else {
         return response(&request, StatusCode::NO_CONTENT, Vec::new(), None);
     };
@@ -155,7 +152,7 @@ pub fn serve(app: &AppHandle, request: Request<Vec<u8>>) -> Response<Vec<u8>> {
         .as_ref()
         .is_none_or(|cached| cached.id != frame.qpc_ns)
     {
-        let Some(bitmap) = video::bitmap(&frame) else {
+        let Some(bitmap) = preview_bitmap(&frame) else {
             return response(&request, StatusCode::NO_CONTENT, Vec::new(), None);
         };
         *image = Some(Cached {

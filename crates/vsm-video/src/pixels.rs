@@ -1,6 +1,8 @@
+#[cfg(any(windows, test))]
 use anyhow::{Result, ensure};
 
 /// Top-down BGRA to limited-range BT.709 NV12, with 2×2 chroma averaging.
+#[cfg(any(windows, test))]
 pub fn bgra_to_nv12(bgra: &[u8], width: u32, height: u32) -> Result<Vec<u8>> {
     let (w, h) = (width as usize, height as usize);
     ensure!(

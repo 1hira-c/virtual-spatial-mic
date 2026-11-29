@@ -1,0 +1,27 @@
+[package]
+name = "vsm-egui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "vsm-egui"
+path = "src/main.rs"
+
+[dependencies]
+vsm-app = { path = "../../crates/vsm-app" }
+vsm-ui = { path = "../../crates/vsm-ui" }
+vsm-vr = { path = "../../crates/vsm-vr" }
+vsm-video = { path = "../../crates/vsm-video" }
+anyhow.workspace = true
+serde_json.workspace = true
+eframe = { version = "=0.36.2", default-features = false, features = ["wgpu", "wayland", "x11", "default_fonts", "accesskit"] }
+rfd = { version = "0.17.2", default-features = false, features = ["xdg-portal"] }
+directories = "6"
+open = "5"
+image = { version = "0.25", default-features = false, features = ["png"] }
+log = "0.4"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+vsm-app = { path = "../../crates/vsm-app", features = ["linux-native"] }

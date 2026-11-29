@@ -73,6 +73,7 @@ struct Take {
     previous_device: u64,
     previous_valid: bool,
     first_audio: i64,
+    first_audio_valid: bool,
     last_audio: i64,
     last_flush: Instant,
 }
@@ -129,6 +130,7 @@ impl Take {
             previous_device: 0,
             previous_valid: false,
             first_audio: -1,
+            first_audio_valid: false,
             last_audio: -1,
             last_flush: Instant::now(),
         })
@@ -177,7 +179,10 @@ impl Take {
                     self.raw_base = engine_frame;
                     self.raw_next = engine_frame;
                     self.raw_started = true;
-                    self.first_audio = row["recorded_time_ns"].as_i64().unwrap_or(-1);
+                    let first = row["recorded_time_ns"].as_i64();
+                    self.first_audio = first.unwrap_or(-1);
+                    self.first_audio_valid =
+                        first.is_some() && row["timestamp_valid"].as_bool().unwrap_or(false);
                 }
                 row["packet_sequence"] = json!(self.sequence);
                 self.sequence += 1;
@@ -250,7 +255,9 @@ impl Take {
         self.report["last_audio_time_ns"] = json!(self.last_audio);
         let start = self.report["recording_start_qpc_ns"].as_i64().unwrap_or(0)
             - self.report["session_origin_ns"].as_i64().unwrap_or(0);
-        self.report["actual_preroll_seconds"] = json!(if self.first_audio >= 0 {
+        // Capture clocks are quantized to 100 ns, so a valid first packet can
+        // precede the nanosecond engine origin. Do not use its sign as validity.
+        self.report["actual_preroll_seconds"] = json!(if self.first_audio_valid {
             ((start - self.first_audio) as f64 / 1e9).max(0.)
         } else {
             0.
@@ -276,6 +283,7 @@ enum Job {
     End(u64, Value),
 }
 struct Active {
+    started_at: i64,
     end_at: i64,
     end: Value,
 }
@@ -561,6 +569,7 @@ impl Ring {
                 self.active.insert(
                     id,
                     Active {
+                        started_at: at,
                         end_at: -1,
                         end: json!({}),
                     },
@@ -648,7 +657,12 @@ impl Ring {
         }
     }
     pub fn stats(&self) -> Value {
-        json!({"ring_bytes":self.ring_bytes,"ring_limit_bytes":64*1024*1024,"ring_preroll_seconds":self.horizon as f64/1e9,"ring_capacity_evictions":self.dropped,"recording":self.recording_id!=0,"gain_locked":self.gain_locked(),"gain_db":self.config["gain_db"],"takes_started":self.sequence,"takes_completed":self.completed,"archive_queue_bytes":self.jobs.bytes()})
+        let seconds = self
+            .active
+            .get(&self.recording_id)
+            .map(|take| clock::now_ns().saturating_sub(take.started_at).max(0) as f64 / 1e9)
+            .unwrap_or(0.);
+        json!({"ring_bytes":self.ring_bytes,"ring_limit_bytes":64*1024*1024,"ring_preroll_seconds":self.horizon as f64/1e9,"ring_capacity_evictions":self.dropped,"recording":self.recording_id!=0,"recording_seconds":seconds,"gain_locked":self.gain_locked(),"gain_db":self.config["gain_db"],"takes_started":self.sequence,"takes_completed":self.completed,"archive_queue_bytes":self.jobs.bytes()})
     }
 }
 impl Drop for Ring {

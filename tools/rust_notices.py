@@ -16,12 +16,12 @@ TARGET = "x86_64-pc-windows-msvc"
 STRONG_COPYLEFT = ("GPL-", "AGPL-", "LGPL-", "SSPL-", "EUPL-", "OSL-")
 
 
-def metadata(metadata_file: Path | None = None):
+def metadata(metadata_file: Path | None = None, target: str = TARGET):
     if metadata_file:
         return json.loads(metadata_file.read_text(encoding="utf-8-sig"))
     return json.loads(subprocess.check_output([
         "cargo", "metadata", "--locked", "--format-version", "1",
-        "--filter-platform", TARGET], cwd=ROOT, encoding="utf-8"))
+        "--filter-platform", target], cwd=ROOT, encoding="utf-8"))
 
 
 def shipped_packages(meta, name=PRODUCT):
@@ -62,14 +62,14 @@ def check(package):
         raise ValueError(f"{package['name']} {package['version']} is only available under {expression}")
 
 
-def generate(destination: Path, metadata_file: Path | None = None):
+def generate(destination: Path, metadata_file: Path | None = None, product: str = PRODUCT, target: str = TARGET):
     destination.mkdir(parents=True, exist_ok=True)
     inventory, sections = [], []
-    for package in shipped_packages(metadata(metadata_file)):
+    for package in shipped_packages(metadata(metadata_file, target), product):
         check(package)
         manifest = Path(package["manifest_path"]).parent
         files = set()
-        for pattern in ["LICENSE*", "COPYING*", "NOTICE*", "license*", "licence*", "licenses/*"]:
+        for pattern in ["LICENSE*", "LICENCE*", "COPYING*", "NOTICE*", "license*", "licence*", "licenses/*"]:
             files.update(p for p in manifest.glob(pattern) if p.is_file())
         if package.get("license_file"):
             files.add(manifest / package["license_file"])
@@ -85,7 +85,7 @@ def generate(destination: Path, metadata_file: Path | None = None):
             sections.append("\nNo separate license file in the registry package. See the SPDX declaration and upstream repository above.\n")
     (destination / "rust-NOTICES.txt").write_text("".join(sections), encoding="utf-8", newline="\n")
     (destination / "rust-dependencies.json").write_text(json.dumps({
-        "target": TARGET, "source": "Cargo.lock", "product": PRODUCT, "crates": inventory,
+        "target": target, "source": "Cargo.lock", "product": product, "crates": inventory,
         "mpl_crates": [f"{r['name']} {r['version']}" for r in inventory if is_mpl(r["license"])],
         "note": "Third-party crates only; does not assign a license to Virtual Spatial Mic."},
         ensure_ascii=False, indent=2) + "\n", encoding="utf-8", newline="\n")
@@ -95,5 +95,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("destination", type=Path)
     parser.add_argument("--metadata", type=Path)
+    parser.add_argument("--product", default=PRODUCT)
+    parser.add_argument("--target", default=TARGET)
     args = parser.parse_args()
-    generate(args.destination, args.metadata)
+    generate(args.destination, args.metadata, args.product, args.target)

@@ -1177,6 +1177,15 @@
       ]
     },
     {
+      "name": "libm",
+      "version": "0.2.16",
+      "license": "MIT",
+      "repository": "https://github.com/rust-lang/compiler-builtins",
+      "license_files": [
+        "LICENSE.txt"
+      ]
+    },
+    {
       "name": "litemap",
       "version": "0.8.3",
       "license": "Unicode-3.0",

@@ -38,10 +38,62 @@ fn main() -> Result<()> {
         );
         return Ok(());
     }
+    if args.get(1).is_some_and(|a| a == "game-audio-probe") {
+        #[cfg(any(windows, all(target_os = "linux", feature = "linux-native")))]
+        {
+            use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
+            let frames = Arc::new(AtomicU64::new(0));
+            let first = Arc::new(AtomicI64::new(0));
+            let last = Arc::new(AtomicI64::new(0));
+            let (count, begin, end) = (frames.clone(), first.clone(), last.clone());
+            let capture =
+                vsm_live::game_audio::GameAudioCapture::start(Arc::new(move |samples, qpc| {
+                    count.fetch_add((samples.len() / 2) as u64, Ordering::Relaxed);
+                    let _ = begin.compare_exchange(0, qpc, Ordering::Relaxed, Ordering::Relaxed);
+                    end.store(qpc, Ordering::Relaxed);
+                    Ok(())
+                }))?;
+            thread::sleep(Duration::from_secs(1));
+            let status = capture.status();
+            println!(
+                "{}",
+                json!({"capture":status,"delivered_frames":frames.load(Ordering::Relaxed),
+                "first_capture_qpc_ns":first.load(Ordering::Relaxed),"last_capture_qpc_ns":last.load(Ordering::Relaxed),
+                "now_qpc_ns":vsm_live::clock::now_ns()})
+            );
+            anyhow::ensure!(
+                !capture.failed(),
+                "VRChat game audio capture failed: {status}"
+            );
+            anyhow::ensure!(
+                frames.load(Ordering::Relaxed) > 0,
+                "VRChatから音声パケットを取得できませんでした"
+            );
+            return Ok(());
+        }
+        #[cfg(not(any(windows, all(target_os = "linux", feature = "linux-native"))))]
+        anyhow::bail!("VRChat game audio capture is supported on Windows only");
+    }
+    if args.get(1).is_some_and(|a| a == "audio-probe") {
+        #[cfg(windows)]
+        {
+            println!("{}", vsm_live::wasapi::vrchat_microphone()?);
+            return Ok(());
+        }
+        #[cfg(all(target_os = "linux", feature = "linux-native"))]
+        {
+            println!("{}", vsm_live::pipewire::vrchat_microphone()?);
+            return Ok(());
+        }
+        #[cfg(not(any(windows, all(target_os = "linux", feature = "linux-native"))))]
+        anyhow::bail!("VRChat microphone detection is supported on Windows only");
+    }
     if args.get(1).is_some_and(|a| a == "devices") {
         #[cfg(windows)]
         println!("{}", vsm_live::wasapi::devices()?);
-        #[cfg(not(windows))]
+        #[cfg(all(target_os = "linux", feature = "linux-native"))]
+        println!("{}", vsm_live::pipewire::devices()?);
+        #[cfg(not(any(windows, all(target_os = "linux", feature = "linux-native"))))]
         println!("{}", json!({"inputs":[],"outputs":[]}));
         return Ok(());
     }

@@ -1,5 +1,8 @@
 'use strict';
 const { invoke, convertFileSrc } = window.__TAURI__.core;
+// Linux playback URLs come from the scoped loopback media service. Other
+// platforms continue to use Tauri's native asset protocol.
+const mediaSource = source => /^http:\/\/127\.0\.0\.1:\d+\/vsm-media\//.test(source) ? source : convertFileSrc(source);
 const el = id => document.getElementById(id);
 const setText = (id, text) => {
   const node = el(id);
@@ -11,6 +14,7 @@ const setText = (id, text) => {
 let state, config, rows = [], selected, busy = false, lastArchive = '', wasRendering = false, monitorEnabled = false;
 let pendingGain, gainTask, gainTimer, recordingPending = false, renaming;
 let preferredOriginal = false, preferredVideo = false, playerKey = '', playerGeneration = 0, playerLoad = Promise.resolve();
+let gameAudioGeneration = 0, gameAudioKey = '', gameAudioReady = false, gameAudioPlayPending, videoBuffering = true;
 let videoConfigPending = false, previewRequest = false, previewGeneration = 0, lastVideoError = '', lastVideoState = '', wasVideoSaving = false;
 let previewAbort, previewFrameNs = '', previewContext;
 const previewUrl = convertFileSrc('frame', 'vsm-preview');
@@ -18,6 +22,8 @@ let workspace = 'audio', captureWorkspace = 'audio', workspaceInitialized = fals
 const captureWorkspaces = ['audio', 'video'];
 const workspaceNames = [...captureWorkspaces, 'library', 'settings'];
 let settingsTask = Promise.resolve(), inputPending = false;
+const AUTO_MICROPHONE = '__vsm_vrchat_auto';
+let lastManualEndpointId = '', vrchatMicrophone;
 const workspaceScroll = new Map();
 function showWorkspace(name) {
   ++workspaceGeneration;
@@ -26,6 +32,7 @@ function showWorkspace(name) {
     if (workspace === 'library') {
       // Leaving the library pauses playback without losing the selected take or seek position.
       for (const id of ['player', 'video-player']) el(id).pause();
+      releaseGameAudio();
     }
     clearVideoPreview();
   }
@@ -50,6 +57,7 @@ function showWorkspace(name) {
   try { localStorage.setItem('vsm.workspace', name); } catch { /* Tabs work without storage. */ }
   window.scrollTo?.(0, workspaceScroll.get(name) || 0);
   updateWorkspace();
+  if (name === 'library') ensureGameAudio();
 }
 function updateWorkspace() {
   const engine = state?.engine || {}, video = state?.video || {};
@@ -165,27 +173,35 @@ function updateSaveSummary() {
   el('save-summary').textContent = `${name} · ${raw}`;
   el('save-summary').title = `${root} · ${raw}`;
 }
+function microphoneMode(value) {
+  return value?.input_mode === 'vrchat' || value?.input_mode === 'manual' ? value.input_mode : value?.endpoint_id ? 'manual' : 'vrchat';
+}
 function updateCaptureDeviceSummary() {
-  const microphone = el('microphone');
+  const microphone = el('microphone'), automatic = microphone.value === AUTO_MICROPHONE;
   const option = [...microphone.options].find(value => value.value === microphone.value);
-  const name = option?.textContent || 'システム既定のマイク';
+  const device = state?.engine?.active ? state.engine.input_device : automatic ? vrchatMicrophone : undefined;
+  const resolved = device?.name || (device?.endpoint_id ? [...microphone.options].find(value => value.value === device.endpoint_id)?.textContent : '');
+  const name = resolved ? (automatic ? `自動：${resolved}` : resolved) : automatic ? '自動（VRChatのマイクを確認待ち）' : option?.textContent || 'マイクを選んでください';
   el('capture-device-summary').textContent = `${name} · ch ${Number(el('channel').value) + 1}`;
-  el('capture-device-summary').title = name;
+  el('capture-device-summary').title = automatic && !resolved ? `${vrchatMicrophone?.error || 'VRChatのマイクを確認しています。'}
+確認できない場合は、マイクを手動で選んでください。` : name;
 }
 function settingsValue() {
-  return { ...config, endpoint_id: el('microphone').value, channel: Number(el('channel').value), gain_db: Number(el('gain').value), save_raw: el('save-raw').checked, monitor_endpoint: el('monitor-device').value };
+  const microphone = el('microphone').value, automatic = microphone === AUTO_MICROPHONE;
+  return { ...config, input_mode: automatic ? 'vrchat' : 'manual', endpoint_id: automatic ? lastManualEndpointId : microphone || lastManualEndpointId, channel: Number(el('channel').value), gain_db: Number(el('gain').value), save_raw: el('save-raw').checked, follow_vrchat_mute: el('follow-vrchat-mute').checked, monitor_endpoint: el('monitor-device').value };
 }
 function updateDeviceAvailability() {
-  const locked = inputPending || !!state?.engine?.active;
-  for (const id of ['microphone', 'channel', 'save-raw', 'choose-root']) el(id).disabled = locked;
-  el('input-toggle').disabled = inputPending;
+  const locked = !config || inputPending || !!state?.engine?.active;
+  for (const id of ['microphone', 'channel', 'save-raw', 'follow-vrchat-mute', 'choose-root']) el(id).disabled = locked;
+  el('input-toggle').disabled = !config || inputPending;
   el('monitor-device').disabled = inputPending;
   el('gain').disabled = inputPending || !!state?.engine?.recording || !!state?.video?.status?.active || !!state?.engine?.gain_locked || recordingPending;
+  updateSpoutRecordingControl();
 }
 function persistDeviceSettings() {
   updateCaptureDeviceSummary();
   updateSaveSummary();
-  if (inputPending || state?.engine?.active) return;
+  if (!config || inputPending || state?.engine?.active) return;
   // Serialize changes and leave the controls intact when an earlier save completes.
   settingsTask = settingsTask.then(async () => {
     if (inputPending || state?.engine?.active) return;
@@ -207,7 +223,7 @@ function videoLocked() {
   return !!engine.recording || !!video.active || !!engine.gain_locked || recordingPending || engine.archive_state === 'finalizing' || video.state === 'finalizing';
 }
 function videoSettingsValue(enabled = !!state?.video?.enabled) {
-  return { enabled, sender_name: state?.video?.sender_name || '', fps: 30, audio_offset_ms: state?.video?.audio_offset_ms ?? 0 };
+  return { enabled, sender_name: state?.video?.sender_name || '', fps: 30, audio_offset_ms: state?.video?.audio_offset_ms ?? 0, follow_spout_recording: !!state?.video?.follow_spout_recording };
 }
 async function saveVideoAudioOffset() {
   if (busy || videoLocked() || videoConfigPending || inputPending) return;
@@ -238,11 +254,52 @@ async function saveVideoAudioOffset() {
     updateWorkspace();
   }
 }
+function updateSpoutRecordingControl() {
+  const video = state?.video || {}, input = el('follow-spout-recording');
+  el('follow-spout-control').hidden = !video.enabled;
+  if (!videoConfigPending) input.checked = !!video.follow_spout_recording;
+  input.disabled = videoLocked() || videoConfigPending || inputPending || !!state?.obs_link?.enabled;
+  input.title = state?.obs_link?.enabled ? '単体録画はOBS連携をOFFにしてください' : '入力が有効でSpout出力がONなら、すぐに録画を開始します';
+}
+async function saveSpoutRecordingSetting() {
+  if (busy || videoLocked() || videoConfigPending || inputPending || state?.obs_link?.enabled || !state?.video?.enabled) {
+    updateSpoutRecordingControl();
+    return;
+  }
+  const enabled = el('follow-spout-recording').checked;
+  busy = true;
+  videoConfigPending = true;
+  notice('');
+  el('record-toggle').disabled = true;
+  updateSpoutRecordingControl();
+  updateWorkspace();
+  try {
+    const configured = await invoke('video_configure', { value: { ...videoSettingsValue(), follow_spout_recording: enabled } });
+    state.video.follow_spout_recording = configured.follow_spout_recording ?? enabled;
+    await poll();
+  } catch (error) {
+    notice(error);
+  } finally {
+    busy = false;
+    videoConfigPending = false;
+    updateVideoState();
+    updateWorkspace();
+  }
+}
+const spoutRecordingLabels = {
+  input_waiting: '入力を有効にするとSpoutに連動します',
+  obs_blocked: 'OBS連携をOFFにしてください',
+  waiting: 'Spoutの出力を待っています',
+  paused: 'SpoutをOFF→ONにすると録画を再開します',
+  recording: '録画中 · Spoutに連動',
+  failed: 'Spout連動の録画に失敗しました',
+};
 function videoConnected(video = state?.video || {}) {
   return !!video.status?.active || video.connection?.state === 'connected';
 }
 function updateVideoState() {
   const video = state?.video || {}, status = video.status || {}, connection = video.connection || {};
+  updateSpoutRecordingControl();
   if (!videoConfigPending) el('video-enabled').checked = !!video.enabled;
   el('video-options').hidden = !el('video-enabled').checked;
   el('video-enabled').disabled = videoLocked() || videoConfigPending;
@@ -252,7 +309,8 @@ function updateVideoState() {
   const connected = videoConnected(video);
   const size = connection.width && connection.height ? ` · ${connection.width}×${connection.height}` : '';
   const saveError = status.state === 'waiting' ? '' : status.error;
-  let text = !video.enabled ? '待機中' : connected ? `接続済み${size}` : connection.state === 'connecting' ? '接続中…' : '探しています…';
+  const waitingLabel = { bridge_missing: 'Spout2PWの準備が必要です', vrchat_not_running: 'VRChatの起動待ち', error: '映像接続エラー' }[connection.state] || (connection.state === 'connecting' ? '接続中…' : '探しています…');
+  let text = !video.enabled ? '待機中' : connected ? `接続済み${size}` : waitingLabel;
   let errorMessage = '';
   if (status.state === 'finalizing') text = '保存中…';
   else if (status.active) text = `録画中${size}`;
@@ -260,9 +318,12 @@ function updateVideoState() {
     text = status.state === 'saved' ? `保存済み · 映像の警告：${saveError}` : `動画保存に失敗：${saveError}`;
     errorMessage = status.state === 'saved' ? `動画は保存しましたが、映像取得に問題がありました：${saveError}` : `動画保存に失敗しました：${saveError}`;
   }
+  if (video.spout_recording?.state === 'failed' && video.spout_recording.error) {
+    errorMessage = `Spout連動の録画に失敗しました：${video.spout_recording.error}`;
+  }
   el('video-state').textContent = text;
   el('video-state').title = connection.error || '';
-  el('video-preview-hint').textContent = connected ? '映像を待っています…' : 'VRChatでカメラを開き、Spout出力をONにしてください';
+  el('video-preview-hint').textContent = connected ? '映像を待っています…' : connection.hint || connection.error || 'VRChatでカメラを開き、Spout出力をONにしてください';
   if (!connected) clearVideoPreview();
   const errorKey = errorMessage ? `${status.state}:${errorMessage}` : '';
   if (errorKey && errorKey !== lastVideoError) notice(errorMessage);
@@ -310,8 +371,29 @@ async function pollVideoPreview() {
   }
 }
 setInterval(pollVideoPreview, 1000 / 30);
-document.addEventListener('visibilitychange', () => { if (document.hidden) clearVideoPreview(); });
-function applyConfig(c) { config = c; el('microphone').value = c.endpoint_id; el('channel').value = c.channel; el('gain').value = c.gain_db; el('gain-value').value = `${c.gain_db} dB`; el('save-raw').checked = c.save_raw; el('output-root').textContent = c.output_root; el('output-root').title = c.output_root; el('monitor-device').value = c.monitor_endpoint; updateCaptureDeviceSummary(); }
+document.addEventListener('visibilitychange', () => {
+  if (document.hidden) {
+    clearVideoPreview();
+    if (!el('video-audio-controls').hidden) el('video-player').pause();
+    releaseGameAudio();
+  } else if (workspace === 'library') ensureGameAudio();
+});
+function applyConfig(c) {
+  config = c;
+  lastManualEndpointId = c.endpoint_id || '';
+  const microphone = el('microphone');
+  if (microphoneMode(c) === 'manual' && lastManualEndpointId && ![...microphone.options].some(value => value.value === lastManualEndpointId)) {
+    const missing = document.createElement('option');
+    missing.value = lastManualEndpointId;
+    missing.textContent = '保存したマイク（見つかりません）';
+    missing.disabled = true;
+    microphone.append(missing);
+  }
+  microphone.value = microphoneMode(c) === 'vrchat' ? AUTO_MICROPHONE : lastManualEndpointId;
+  el('channel').value = c.channel; el('gain').value = c.gain_db; el('gain-value').value = `${c.gain_db} dB`; el('save-raw').checked = c.save_raw; el('follow-vrchat-mute').checked = c.follow_vrchat_mute !== false; el('output-root').textContent = c.output_root; el('output-root').title = c.output_root; el('monitor-device').value = c.monitor_endpoint;
+  updateCaptureDeviceSummary();
+  updateDeviceAvailability();
+}
 function flushGain() {
   clearTimeout(gainTimer);
   gainTimer = undefined;
@@ -398,8 +480,160 @@ async function refresh() {
   const row = unique.get(path) || rows[0];
   if (row) select(row); else { clearPlayer(); renderList(); }
 }
+let gameAudioStatus = '';
+function setGameAudioStatus(text) {
+  // A playback failure stays visible until a retry succeeds or the take changes.
+  gameAudioStatus = text;
+  const shown = videoAudioError || text;
+  el('game-audio-state').textContent = shown;
+  el('game-audio-state').hidden = !shown;
+}
+function releaseGameAudio() {
+  ++gameAudioGeneration;
+  gameAudioKey = '';
+  gameAudioReady = false;
+  gameAudioPlayPending = undefined;
+  const game = el('game-audio-player');
+  game.pause();
+  game.removeAttribute('src');
+  game.load();
+}
+function gameAudioVisible() {
+  return workspace === 'library' && !document.hidden && !el('video-player').hidden && !el('video-audio-controls').hidden;
+}
+// The microphone checkbox needs the video routed through a Web Audio gain.
+// An element can be captured only once, so a created context/source is kept for
+// retry and never left half-routed. Failures pause rather than play a selection
+// different from the checkboxes; the next play retries.
+let videoAudioContext, videoMicSource, videoMicGain, videoAudioError = '';
+function ensureVideoAudio() {
+  if (videoMicGain) return;
+  const AudioContextType = window.AudioContext || window.webkitAudioContext;
+  if (!AudioContextType) throw new Error('このWebViewはWeb Audioに対応していません');
+  if (!videoAudioContext) {
+    videoAudioContext = new AudioContextType();
+    videoAudioContext.onstatechange = () => {
+      if (videoAudioContext.state !== 'running' && !el('video-player').paused && videoAudioRequired()) {
+        failVideoAudio(new Error(`音声出力が停止しました（${videoAudioContext.state}）`));
+      }
+    };
+  }
+  videoMicSource ||= videoAudioContext.createMediaElementSource(el('video-player'));
+  const gain = videoAudioContext.createGain();
+  gain.connect(videoAudioContext.destination);
+  videoMicSource.connect(gain);
+  videoMicGain = gain;
+}
+function videoAudioRequired() {
+  // A captured video is audible only through the complete, running graph.
+  return !!videoMicSource || (!el('video-player').hidden && !el('video-audio-controls').hidden);
+}
+function videoAudioBlocked() {
+  return videoAudioRequired() && !(videoMicGain && videoAudioContext.state === 'running');
+}
+function setVideoAudioError(text) {
+  videoAudioError = text;
+  setGameAudioStatus(gameAudioStatus);
+}
+function failVideoAudio(error) {
+  el('video-player').pause();
+  el('game-audio-player').pause();
+  const message = `マイクとVRChat音声を再生できません。もう一度再生すると再試行します：${error?.message || error}`;
+  setVideoAudioError(message);
+  notice(message);
+}
+function prepareVideoAudio() {
+  if (!videoAudioRequired()) return;
+  try {
+    ensureVideoAudio();
+  } catch (error) {
+    failVideoAudio(error);
+    return;
+  }
+  syncVideoAudio();
+  const context = videoAudioContext, generation = playerGeneration;
+  if (context.state === 'running') {
+    setVideoAudioError('');
+    return;
+  }
+  let resumed;
+  try { resumed = Promise.resolve(context.resume()); } catch (error) { resumed = Promise.reject(error); }
+  resumed.then(() => {
+    if (context.state !== 'running') throw new Error(`音声出力を開始できません（${context.state}）`);
+    if (generation !== playerGeneration) return;
+    setVideoAudioError('');
+    syncGameAudio(true);
+  }).catch(error => { if (generation === playerGeneration) failVideoAudio(error); });
+}
+function syncVideoAudio() {
+  // Native controls own the overall mute/volume; the checkboxes only select sources.
+  const video = el('video-player'), game = el('game-audio-player');
+  const masterMuted = video.muted || video.volume === 0;
+  if (videoMicGain) videoMicGain.gain.value = el('video-mic-audio').checked && !masterMuted ? 1 : 0;
+  game.volume = video.volume;
+  game.muted = masterMuted || !el('video-game-audio').checked || el('video-game-audio').disabled;
+}
+function failGameAudio(error) {
+  gameAudioReady = false;
+  el('game-audio-player').pause();
+  el('video-game-audio').disabled = true;
+  syncVideoAudio();
+  setGameAudioStatus('VRChat音声を再生できません');
+  notice(`VRChat音声を再生できません：${error}`);
+}
+function syncGameAudio(force = false) {
+  syncVideoAudio();
+  const video = el('video-player'), game = el('game-audio-player');
+  if (!gameAudioReady || !gameAudioVisible()) { game.pause(); return; }
+  game.playbackRate = video.playbackRate;
+  if (force || Math.abs(game.currentTime - video.currentTime) > 0.12) {
+    try { game.currentTime = video.currentTime; } catch { /* Retry when the media can seek. */ }
+  }
+  // VRChat audio never plays alone while the microphone route is unavailable.
+  if (video.paused || video.ended || videoBuffering || video.seeking || videoAudioBlocked() || (Number.isFinite(game.duration) && video.currentTime >= game.duration)) { game.pause(); return; }
+  if (!game.paused || gameAudioPlayPending) return;
+  const generation = gameAudioGeneration;
+  try {
+    const pending = game.play();
+    gameAudioPlayPending = pending;
+    Promise.resolve(pending).then(() => {
+      if (generation === gameAudioGeneration && (!gameAudioVisible() || video.paused || videoBuffering)) game.pause();
+    }).catch(error => {
+      if (generation !== gameAudioGeneration) return;
+      if (error?.name === 'AbortError' && (video.paused || videoBuffering || !gameAudioVisible())) return;
+      failGameAudio(error);
+    }).finally(() => { if (gameAudioPlayPending === pending) gameAudioPlayPending = undefined; });
+  } catch (error) { if (generation === gameAudioGeneration) failGameAudio(error); }
+}
+async function ensureGameAudio() {
+  const row = selected;
+  if (!row?.has_game_audio || !gameAudioVisible() || !el('video-player').getAttribute('src')) return;
+  const key = JSON.stringify([playerKey, recordingKey(row.directory)]);
+  if (key === gameAudioKey) return;
+  releaseGameAudio();
+  gameAudioKey = key;
+  const generation = gameAudioGeneration, mainGeneration = playerGeneration;
+  el('video-game-audio').disabled = false;
+  syncVideoAudio();
+  setGameAudioStatus('VRChat音声を読み込み中…');
+  try {
+    const path = await invoke('recording_game_audio', { path: row.directory });
+    if (generation !== gameAudioGeneration || mainGeneration !== playerGeneration || !gameAudioVisible()) return;
+    const game = el('game-audio-player');
+    game.src = mediaSource(path);
+    game.load();
+    syncVideoAudio();
+    if (game.readyState >= 1) {
+      gameAudioReady = true;
+      setGameAudioStatus('');
+      syncGameAudio(true);
+    }
+  } catch (error) { if (generation === gameAudioGeneration && mainGeneration === playerGeneration) failGameAudio(error); }
+}
 function clearPlayer() {
   ++playerGeneration;
+  releaseGameAudio();
+  videoBuffering = true;
   playerKey = '';
   playerLoad = Promise.resolve();
   for (const id of ['player', 'video-player']) {
@@ -409,6 +643,14 @@ function clearPlayer() {
   }
   el('player').hidden = false;
   el('video-player').hidden = true;
+  el('video-player').muted = false;
+  videoAudioError = '';
+  el('video-audio-controls').hidden = true;
+  el('video-mic-audio').checked = true;
+  el('video-game-audio').checked = true;
+  el('video-game-audio').disabled = false;
+  syncVideoAudio();
+  setGameAudioStatus('');
   el('playing').textContent = '';
   for (const id of ['play-video', 'play-processed', 'play-original']) {
     el(id).setAttribute('aria-pressed', 'false');
@@ -427,7 +669,7 @@ async function syncPlayer(autoplay = false) {
   const original = !video && row.raw_saved && (preferredOriginal || !row.audio_path);
   const kind = video ? 'video' : original ? 'original' : 'processed';
   const player = el(video ? 'video-player' : 'player');
-  const key = JSON.stringify([recordingKey(row.directory), kind, video ? row.video_path : original ? '' : row.audio_path]);
+  const key = JSON.stringify([recordingKey(row.directory), kind, video ? row.video_path : original ? '' : row.audio_path, video && !!row.has_game_audio]);
   // Refreshing the list must not reset playback or its seek position.
   if (key !== playerKey) {
     clearPlayer();
@@ -440,11 +682,13 @@ async function syncPlayer(autoplay = false) {
           : await invoke('recording_audio', { path: row.directory, original: !!original });
         // A slower previous selection must never replace the current recording.
         if (generation !== playerGeneration) return;
-        player.src = convertFileSrc(path);
+        player.src = mediaSource(path);
         player.load();
         el('player').hidden = video;
         el('video-player').hidden = !video;
-        el('playing').textContent = video ? '動画 · 処理済み音声' : original ? '原音 (RAW)' : '処理済み音声';
+        el('video-audio-controls').hidden = !(video && row.has_game_audio);
+        if (video) syncVideoAudio();
+        el('playing').textContent = video ? (row.has_game_audio ? '動画 · マイク / VRChat音声' : '動画 · 処理済み音声') : original ? '原音 (RAW)' : '処理済み音声';
         const id = video ? 'play-video' : original ? 'play-original' : 'play-processed';
         el(id).setAttribute('aria-pressed', 'true');
         el(id).classList.add('btn-primary');
@@ -458,9 +702,16 @@ async function syncPlayer(autoplay = false) {
   }
   const generation = playerGeneration;
   await playerLoad;
+  if (video && generation === playerGeneration && playerKey === key) {
+    syncVideoAudio();
+    ensureGameAudio();
+  }
   if (autoplay && workspace === 'library' && generation === playerGeneration && playerKey === key && player.getAttribute('src')) {
     try { await player.play(); }
-    catch (error) { if (generation === playerGeneration) throw error; }
+    catch (error) {
+      // A Web Audio failure pauses during play and has already reported its cause.
+      if (generation === playerGeneration && !(error?.name === 'AbortError' && videoAudioError)) throw error;
+    }
   }
 }
 async function play(original) { preferredVideo = false; preferredOriginal = original; await syncPlayer(true); }
@@ -487,10 +738,13 @@ async function poll() {
   } else {
     el('runtime').hidden = true;
   }
-  const liveLabel = !active ? '待機中' : (e.pose_ready ? '準備完了' : '位置データ待ち');
+  const mute = e.vrchat_mute || {};
+  const waitingMute = active && state.config.follow_vrchat_mute !== false && !mute.known;
+  const muted = active && !!mute.enabled && !!mute.muted;
+  const liveLabel = !active ? '待機中' : waitingMute ? 'ミュート状態待ち' : muted ? 'ミュート中' : (e.pose_ready ? '準備完了' : '位置データ待ち');
   setText('live-state', liveLabel);
-  el('live-state').classList.toggle('running', active && e.pose_ready);
-  el('live-state').classList.toggle('waiting', active && !e.pose_ready);
+  el('live-state').classList.toggle('running', active && e.pose_ready && !muted && !waitingMute);
+  el('live-state').classList.toggle('waiting', active && (!e.pose_ready || muted || waitingMute));
   setText('input-toggle', active ? '入力を無効にする' : '入力を有効にする');
   el('input-toggle').classList.toggle('active', active);
   const obs = state.obs_link, obsLinked = obs.status?.state === 'connected';
@@ -499,11 +753,13 @@ async function poll() {
   el('record-toggle').disabled = videoConfigPending || workspacePending || !active || (obsLinked && !video.status?.active) || recordingPending || finalizing || (!recording && !!e.gain_locked) || (!recording && video.enabled && !videoConnected(video));
   setText('record-toggle', video.enabled ? (recording ? '録画を停止' : '録画を開始') : (recording ? '録音を停止' : '録音を開始'));
   el('record-toggle').classList.toggle('recording', recording);
-  el('record-state').textContent = finalizing ? '保存中…' : recording ? (video.status?.active ? '録画中' : obsLinked ? '録音中 · OBSの録画に連動' : '録音中') : active ? (obsLinked ? 'OBSの録画開始を待っています · 直前の音声も保持しています' : '待機中 · 直前の音声も保持しています') : '';
+  const spoutText = video.enabled && video.follow_spout_recording ? spoutRecordingLabels[video.spout_recording?.state] || '' : '';
+  el('record-state').textContent = finalizing ? '保存中…' : recording ? (video.status?.active ? (video.spout_recording?.state === 'recording' ? spoutRecordingLabels.recording : '録画中') : obsLinked ? '録音中 · OBSの録画に連動' : '録音中') : spoutText || (active ? (obsLinked ? 'OBSの録画開始を待っています · 直前の音声も保持しています' : '待機中 · 直前の音声も保持しています') : '');
   el('obs-state').textContent = obsText(obs);
   el('obs-summary').textContent = obs.enabled ? obsText(obs) : '無効';
-  el('pose-state').textContent = e.message || '';
+  el('pose-state').textContent = waitingMute ? 'VRChatのミュート状態を確認しています。' : muted ? 'VRChatでミュート中です。' : e.message || '';
   updateDeviceAvailability();
+  updateCaptureDeviceSummary();
   el('monitor-toggle').disabled = !active;
   setText('monitor-toggle', monitorEnabled ? 'モニター停止' : 'モニター開始');
   el('monitor-state').textContent = state.monitor.error || (state.monitor.ready ? '出力中' : monitorEnabled ? '準備中' : '');
@@ -531,7 +787,7 @@ async function poll() {
   updateWorkspace();
 }
 function canRename() {
-  return !!selected && ['stopped', 'complete', 'failed', 'cancelled'].includes(selected.status) && !state?.render.active;
+  return !!selected && ['stopped', 'complete', 'failed', 'cancelled'].includes(selected.status) && !state?.render.active && state?.video?.status?.state !== 'finalizing';
 }
 function closeRename() {
   renaming = undefined;
@@ -601,6 +857,7 @@ async function toggleRecording() {
   el('gain').disabled = true;
   el('video-enabled').disabled = true;
   el('video-audio-offset-ms').disabled = true;
+  el('follow-spout-recording').disabled = true;
   try {
     await flushGain();
     await invoke('record_control', { recording: !stopping });
@@ -640,8 +897,15 @@ el('gain').addEventListener('input', () => {
   pendingGain = Number(el('gain').value);
   if (!gainTimer) gainTimer = setTimeout(() => flushGain().catch(notice), 50);
 });
+el('follow-spout-recording').addEventListener('change', saveSpoutRecordingSetting);
 el('video-audio-offset-ms').addEventListener('change', saveVideoAudioOffset);
-for (const id of ['microphone', 'channel', 'monitor-device', 'save-raw']) el(id).addEventListener('change', persistDeviceSettings);
+el('microphone').addEventListener('change', () => {
+  if (!config || inputPending || state?.engine?.active) return;
+  const value = el('microphone').value;
+  if (value && value !== AUTO_MICROPHONE) lastManualEndpointId = value;
+  persistDeviceSettings();
+});
+for (const id of ['channel', 'monitor-device', 'save-raw', 'follow-vrchat-mute']) el(id).addEventListener('change', persistDeviceSettings);
 for (const id of ['save-settings', 'obs-settings', 'reprocess-settings']) {
   const key = `vsm.${id}.open`;
   try { el(id).open = localStorage.getItem(key) === 'true'; } catch { /* Storage may be unavailable. */ }
@@ -650,6 +914,30 @@ for (const id of ['save-settings', 'obs-settings', 'reprocess-settings']) {
   });
 }
 el('player').addEventListener('error', () => { if (el('player').getAttribute('src')) notice('音声を再生できませんでした。保存場所からWAVを確認できます。'); });
-el('video-player').addEventListener('error', () => { if (el('video-player').getAttribute('src')) notice('動画を再生できませんでした。保存場所からMP4を確認できます。'); });
-async function initialize() { await poll(); const devices = await invoke('audio_devices'); for (const [key, id] of [['inputs','microphone'], ['outputs','monitor-device']]) { for (const d of devices[key] || []) { const option = document.createElement('option'); option.value = d.endpoint_id || d.id; option.textContent = `${d.name || d.friendly_name}${d.supported === false ? '（形式未対応）' : ''}`; option.disabled = d.supported === false; el(id).append(option); } } applyConfig(state.config); applyObsSettings(state.obs_link); if (devices.message) notice(devices.message); await refresh(); }
+el('video-player').addEventListener('error', () => {
+  releaseGameAudio();
+  if (el('video-player').getAttribute('src')) notice('動画を再生できませんでした。保存場所からMP4を確認できます。');
+});
+el('video-player').addEventListener('volumechange', syncVideoAudio);
+for (const id of ['video-mic-audio', 'video-game-audio']) el(id).addEventListener('change', syncVideoAudio);
+el('game-audio-player').addEventListener('loadedmetadata', () => {
+  if (!gameAudioKey || !el('game-audio-player').getAttribute('src') || !gameAudioVisible()) return;
+  gameAudioReady = true;
+  setGameAudioStatus('');
+  syncGameAudio(true);
+});
+el('game-audio-player').addEventListener('error', () => {
+  if (gameAudioKey && el('game-audio-player').getAttribute('src')) failGameAudio(el('game-audio-player').error?.message || '音声ファイルを読み込めません');
+});
+el('video-player').addEventListener('play', () => { videoBuffering = true; prepareVideoAudio(); ensureGameAudio(); syncGameAudio(true); });
+el('video-player').addEventListener('playing', () => { videoBuffering = false; syncGameAudio(true); });
+for (const event of ['pause', 'waiting', 'stalled', 'ended']) el('video-player').addEventListener(event, () => { videoBuffering = true; el('game-audio-player').pause(); });
+el('video-player').addEventListener('seeking', () => { videoBuffering = true; syncGameAudio(true); });
+el('video-player').addEventListener('seeked', () => {
+  const video = el('video-player');
+  videoBuffering = !video.paused && video.readyState < 3;
+  syncGameAudio(true);
+});
+for (const event of ['timeupdate', 'ratechange', 'loadedmetadata']) el('video-player').addEventListener(event, () => syncGameAudio());
+async function initialize() { await poll(); const devices = await invoke('audio_devices'); vrchatMicrophone = devices.vrchat_microphone; for (const [key, id] of [['inputs','microphone'], ['outputs','monitor-device']]) { for (const d of devices[key] || []) { const option = document.createElement('option'); option.value = d.endpoint_id || d.id; option.textContent = `${d.name || d.friendly_name}${d.supported === false ? '（形式未対応）' : ''}`; option.disabled = d.supported === false; el(id).append(option); } } applyConfig(state.config); applyObsSettings(state.obs_link); if (devices.message) notice(devices.message); await refresh(); }
 initialize().catch(notice).finally(() => { setInterval(() => { if (!busy) poll().catch(notice); }, 700); });
